@@ -1,4 +1,4 @@
-"""Concurrent launcher for HMG 3.0 HTTP, SSH, and SMB deception services."""
+"""Concurrent launcher for HMG 3.0 HTTP, SSH, SMB, and Redis deception services."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import logging
 import signal
 
 from honeypots.http_decoy import create_uvicorn_server
+from honeypots.redis_decoy import start_redis_decoy
 from honeypots.smb_decoy import start_smb_decoy
 from honeypots.ssh_decoy import start_ssh_decoy
 
@@ -14,7 +15,7 @@ logger = logging.getLogger("hmg.honeypots.runner")
 
 
 async def run_all_decoys() -> None:
-    """Start HTTP, SSH, and SMB decoys concurrently with graceful signal shutdown."""
+    """Start HTTP, SSH, SMB, and Redis decoys concurrently with clean shutdown."""
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
 
@@ -31,23 +32,26 @@ async def run_all_decoys() -> None:
     http_server = create_uvicorn_server()
     ssh_server = await start_ssh_decoy()
     smb_server = await start_smb_decoy()
+    redis_server = await start_redis_decoy()
 
     http_task = asyncio.create_task(http_server.serve(), name="http-decoy")
     ssh_task = asyncio.create_task(ssh_server.wait_closed(), name="ssh-decoy")
     smb_task = asyncio.create_task(smb_server.serve_forever(), name="smb-decoy")
+    redis_task = asyncio.create_task(redis_server.serve_forever(), name="redis-decoy")
     stop_task = asyncio.create_task(stop_event.wait(), name="stop-signal")
 
     try:
         await asyncio.wait(
-            [http_task, ssh_task, smb_task, stop_task],
+            [http_task, ssh_task, smb_task, redis_task, stop_task],
             return_when=asyncio.FIRST_COMPLETED,
         )
     finally:
         http_server.should_exit = True
         ssh_server.close()
         smb_server.close()
+        redis_server.close()
 
-        for task in (stop_task, smb_task, ssh_task):
+        for task in (stop_task, redis_task, smb_task, ssh_task):
             if not task.done():
                 task.cancel()
 
@@ -55,8 +59,10 @@ async def run_all_decoys() -> None:
             http_task,
             ssh_task,
             smb_task,
+            redis_task,
             ssh_server.wait_closed(),
             smb_server.wait_closed(),
+            redis_server.wait_closed(),
             return_exceptions=True,
         )
         logger.info("All deception services stopped.")

@@ -6,6 +6,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -20,8 +21,10 @@ if str(PROJECT_ROOT) not in sys.path:
 from backend.models import HoneypotEventIn
 from honeypots import common
 from honeypots.http_decoy import create_http_decoy_app
+from honeypots.redis_decoy import start_redis_decoy
 from honeypots.smb_decoy import start_smb_decoy
 from honeypots.ssh_decoy import simulate_shell_command, start_ssh_decoy
+from protected_portal.server import create_portal_server
 
 
 @pytest.fixture()
@@ -237,3 +240,77 @@ def test_emit_event_logs_warning_when_backend_unreachable(
 
     assert ok is False
     assert "Backend unreachable" in caplog.text
+
+
+def test_redis_decoy_resp_commands_redaction_and_event_emission(
+    captured_backend_posts: list[tuple[str, dict[str, Any]]],
+) -> None:
+    async def _run() -> None:
+        server = await start_redis_decoy(host="127.0.0.1", port=0)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+
+            # RESP PING
+            writer.write(b"*1\r\n$4\r\nPING\r\n")
+            await writer.drain()
+            pong = await asyncio.wait_for(reader.read(256), timeout=2.0)
+            assert pong == b"+PONG\r\n"
+
+            # RESP AUTH (password must be redacted in emitted event)
+            writer.write(b"*2\r\n$4\r\nAUTH\r\n$15\r\nsupersecretpass\r\n")
+            await writer.drain()
+            auth_reply = await asyncio.wait_for(reader.read(256), timeout=2.0)
+            assert auth_reply == b"-ERR invalid password\r\n"
+
+            # RESP INFO
+            writer.write(b"*1\r\n$4\r\nINFO\r\n")
+            await writer.drain()
+            info_reply = await asyncio.wait_for(reader.read(1024), timeout=2.0)
+            assert b"redis_version:7.2.4" in info_reply
+
+            writer.write(b"QUIT\r\n")
+            await writer.drain()
+            await asyncio.wait_for(reader.read(256), timeout=2.0)
+            writer.close()
+            await writer.wait_closed()
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(_run())
+
+    assert len(captured_backend_posts) == 4
+    auth_event = HoneypotEventIn.model_validate(captured_backend_posts[1][1])
+    assert auth_event.honeypot_service == "redis_decoy"
+    assert auth_event.event_type == "redis_probe"
+    assert auth_event.details["command"] == "AUTH"
+    assert auth_event.details["password_redacted"] is True
+    assert auth_event.details["password_length"] == len("supersecretpass")
+    assert "supersecretpass" not in str(auth_event.details)
+
+    info_event = HoneypotEventIn.model_validate(captured_backend_posts[2][1])
+    assert info_event.details["command"] == "INFO"
+
+
+def test_protected_portal_heartbeat_returns_200_json() -> None:
+    server = create_portal_server(host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        hb = httpx.get(f"http://127.0.0.1:{port}/api/heartbeat", timeout=2.0)
+        assert hb.status_code == 200
+        data = hb.json()
+        assert data["status"] == "online"
+        assert data["server"] == "Clinic Billing Server"
+        assert data["timestamp"].endswith("Z")
+
+        home = httpx.get(f"http://127.0.0.1:{port}/", timeout=2.0)
+        assert home.status_code == 200
+        assert "Community Clinic Patient" in home.text
+        assert "/api/heartbeat" in home.text
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)

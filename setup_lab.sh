@@ -5,6 +5,9 @@ set -e
 for ns in attacker normal protected; do
   sudo ip netns del $ns 2>/dev/null || true
 done
+for veth in veth-attacker veth-normal veth-protected; do
+  sudo ip link del $veth 2>/dev/null || true
+done
 sudo ip link del br-lan 2>/dev/null || true
 sudo ip link del br-prot 2>/dev/null || true
 sudo nft delete table inet hmg_guard 2>/dev/null || true

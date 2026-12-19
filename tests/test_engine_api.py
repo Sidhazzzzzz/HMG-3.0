@@ -540,3 +540,77 @@ def test_settings_disable_auto_block_keeps_high_risk_pending_and_ws(
     assert devices[0]["friendly_name"] == "Front Desk PC"
     assert devices[0]["event_count"] == 2
     assert api_client.get("/api/audit/verify", headers=analyst_headers).json()["valid"] is True
+
+
+def test_redis_probe_scoring_and_multi_protocol_correlation(
+    api_client: TestClient,
+) -> None:
+    # Single Redis INFO probe (+25, T1046) -> noise tier
+    info_resp = api_client.post(
+        "/api/events",
+        headers=INGEST_HEADERS,
+        json={
+            "source_ip": "10.10.10.10",
+            "source_port": 49001,
+            "target_ip": "10.10.10.1",
+            "target_port": 6379,
+            "honeypot_service": "redis_decoy",
+            "event_type": "redis_probe",
+            "details": {"command": "INFO"},
+            "timestamp": "2026-12-19T10:40:00Z",
+        },
+    )
+    assert info_resp.status_code == 201
+    assert info_resp.json()["risk_score"] == 25
+    assert info_resp.json()["risk_tier"] == "noise"
+    assert any(t["id"] == "T1046" for t in info_resp.json()["mitre_tags"])
+
+    # Redis AUTH (+30, T1110) + HTTP sensitive (/admin, +25, T1190) +
+    # multi-protocol bonus (+20, T1021) = 75 -> high, auto_quarantined
+    auth_resp = api_client.post(
+        "/api/events",
+        headers=INGEST_HEADERS,
+        json={
+            "source_ip": "10.10.10.10",
+            "source_port": 49001,
+            "target_ip": "10.10.10.1",
+            "target_port": 6379,
+            "honeypot_service": "redis_decoy",
+            "event_type": "redis_probe",
+            "details": {
+                "command": "AUTH",
+                "password_redacted": True,
+                "password_length": 16,
+            },
+            "timestamp": "2026-12-19T10:40:10Z",
+        },
+    )
+    assert auth_resp.status_code == 201
+    assert auth_resp.json()["risk_score"] == 30
+    assert any(t["id"] == "T1110" for t in auth_resp.json()["mitre_tags"])
+
+    http_resp = api_client.post(
+        "/api/events",
+        headers=INGEST_HEADERS,
+        json={
+            "source_ip": "10.10.10.10",
+            "source_port": 49002,
+            "target_ip": "10.10.10.1",
+            "target_port": 8088,
+            "honeypot_service": "http_decoy",
+            "event_type": "http_sensitive_probe",
+            "details": {"method": "GET", "path": "/admin"},
+            "timestamp": "2026-12-19T10:40:20Z",
+        },
+    )
+    assert http_resp.status_code == 201
+    body = http_resp.json()
+    assert body["risk_score"] == 75
+    assert body["risk_tier"] == "high"
+    assert body["incident"]["status"] == "auto_quarantined"
+    assert any(
+        r["rule_id"] == "multi_protocol_lateral_movement" and "REDIS" in r["reason"]
+        for r in body["risk_breakdown"]
+    )
+    assert "internal cache service" in body["incident"]["owner_summary"]
+

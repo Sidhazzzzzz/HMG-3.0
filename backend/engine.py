@@ -66,6 +66,8 @@ def _event_protocol_family(event: dict[str, Any]) -> str | None:
         return "ssh"
     if service == "smb_decoy" or etype.startswith("smb_"):
         return "smb"
+    if service == "redis_decoy" or etype.startswith("redis_"):
+        return "redis"
     return None
 
 
@@ -179,6 +181,41 @@ def evaluate_risk(events: list[dict[str, Any]]) -> tuple[int, list[dict[str, Any
                 "mitre_tactic": "Lateral Movement",
             }
         )
+
+    redis_events = [
+        ev
+        for ev in events
+        if ev.get("event_type") == "redis_probe"
+        or str(ev.get("honeypot_service", "")).lower() == "redis_decoy"
+    ]
+    if redis_events:
+        has_redis_auth = any(
+            str((ev.get("details") or {}).get("command", "")).upper() == "AUTH"
+            or (ev.get("details") or {}).get("password_redacted") is True
+            for ev in redis_events
+        )
+        if has_redis_auth:
+            triggered.append(
+                {
+                    "rule_id": "redis_probe",
+                    "points": 30,
+                    "reason": "Attempted Redis authentication against deception cache",
+                    "mitre_id": "T1110",
+                    "mitre_name": "Brute Force",
+                    "mitre_tactic": "Credential Access",
+                }
+            )
+        else:
+            triggered.append(
+                {
+                    "rule_id": "redis_probe",
+                    "points": 25,
+                    "reason": "Probed Redis cache service",
+                    "mitre_id": "T1046",
+                    "mitre_name": "Network Service Discovery",
+                    "mitre_tactic": "Discovery",
+                }
+            )
 
     distinct_protocols = sorted(
         {
@@ -300,6 +337,9 @@ def build_owner_summary(
     if "smb_share_probe" in rule_ids:
         sample_shares = ", ".join(iocs["shares"][:3]) or "shared folders"
         behaviors.append(f"searched for network file shares ({sample_shares})")
+
+    if "redis_probe" in rule_ids:
+        behaviors.append("probed the internal cache service")
 
     if not behaviors:
         behaviors.append("sent suspicious traffic to a decoy service")
