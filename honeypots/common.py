@@ -13,6 +13,7 @@ logger = logging.getLogger("hmg.honeypots")
 
 DEFAULT_BIND_HOST = "10.10.10.1"
 DEFAULT_BACKEND_URL = "http://127.0.0.1:8000/api/events"
+DEFAULT_INGEST_KEY = "hmg-ingest-local-2026"
 DEFAULT_POST_TIMEOUT = 2.0
 
 
@@ -34,6 +35,11 @@ def get_backend_url() -> str:
     return os.environ.get("HMG_BACKEND_URL", DEFAULT_BACKEND_URL)
 
 
+def get_ingest_key() -> str:
+    """Resolve shared internal header key for event ingestion."""
+    return os.environ.get("HMG_INGEST_KEY", DEFAULT_INGEST_KEY)
+
+
 async def emit_event(
     event: HoneypotEventIn,
     backend_url: str | None = None,
@@ -42,10 +48,11 @@ async def emit_event(
     """POST a HoneypotEventIn payload to the backend without crashing on failure."""
     url = backend_url or get_backend_url()
     payload = event.model_dump(mode="json")
+    headers = {"X-HMG-Ingest-Key": get_ingest_key()}
 
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.post(url, json=payload)
+            response = await client.post(url, json=payload, headers=headers)
             if response.status_code >= 400:
                 logger.warning(
                     "Backend rejected honeypot event (%s -> %s): HTTP %s",

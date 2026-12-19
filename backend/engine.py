@@ -11,6 +11,7 @@ from typing import Any
 
 from backend.containment import PROTECTED_SERVER_IP, quarantine_ip
 from backend.db import append_audit, canonical_json, get_connection
+from backend.devices import lookup_mac_address, resolve_friendly_name
 from backend.models import HoneypotEventIn, normalize_utc_iso, utc_now_iso
 
 logger = logging.getLogger("hmg.engine")
@@ -33,6 +34,15 @@ URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 
 
+def classify_risk_tier(score: int) -> str:
+    """Map numeric risk score (0-100) to the 3-tier policy."""
+    if score >= 70:
+        return "high"
+    if score >= 40:
+        return "medium"
+    return "noise"
+
+
 def _parse_utc_dt(value: str) -> datetime:
     normalized = normalize_utc_iso(value)
     return datetime.fromisoformat(normalized.replace("Z", "+00:00")).astimezone(
@@ -47,10 +57,20 @@ def _append_unique(target: list[str], value: Any) -> None:
             target.append(cleaned)
 
 
-def _is_http_event(event: dict[str, Any]) -> bool:
+def _event_protocol_family(event: dict[str, Any]) -> str | None:
     service = str(event.get("honeypot_service", "")).lower()
     etype = str(event.get("event_type", "")).lower()
-    return service == "http_decoy" or etype.startswith("http_")
+    if service == "http_decoy" or etype.startswith("http_"):
+        return "http"
+    if service == "ssh_decoy" or etype.startswith("ssh_"):
+        return "ssh"
+    if service == "smb_decoy" or etype.startswith("smb_"):
+        return "smb"
+    return None
+
+
+def _is_http_event(event: dict[str, Any]) -> bool:
+    return _event_protocol_family(event) == "http"
 
 
 def _is_ssh_recon_command(command: str) -> bool:
@@ -65,8 +85,18 @@ def _is_ssh_recon_command(command: str) -> bool:
     )
 
 
+def _ssh_command_mitre(commands: list[str]) -> tuple[str, str, str]:
+    """Return ATT&CK v20.1 (technique_id, technique_name, tactic) for SSH commands."""
+    lowered = [c.strip().lower() for c in commands]
+    if any(c.startswith(("wget", "curl")) for c in lowered):
+        return ("T1105", "Ingress Tool Transfer", "Command and Control")
+    if any("cat /etc/passwd" in c for c in lowered):
+        return ("T1087", "Account Discovery", "Discovery")
+    return ("T1059", "Command and Scripting Interpreter", "Execution")
+
+
 def evaluate_risk(events: list[dict[str, Any]]) -> tuple[int, list[dict[str, Any]]]:
-    """Evaluate explainable rule-based risk score (0-100) for correlated events."""
+    """Evaluate explainable ATT&CK v20.1 rule-based risk score (0-100)."""
     triggered: list[dict[str, Any]] = []
 
     http_events = [ev for ev in events if _is_http_event(ev)]
@@ -81,8 +111,9 @@ def evaluate_risk(events: list[dict[str, Any]]) -> tuple[int, list[dict[str, Any
                 "rule_id": "http_sensitive_path",
                 "points": 25,
                 "reason": "Probed sensitive HTTP portal paths",
-                "mitre_id": "T1595 / T1190",
-                "mitre_name": "Active Scanning / Exploit Public-Facing Application",
+                "mitre_id": "T1190",
+                "mitre_name": "Exploit Public-Facing Application",
+                "mitre_tactic": "Initial Access",
             }
         )
 
@@ -94,6 +125,7 @@ def evaluate_risk(events: list[dict[str, Any]]) -> tuple[int, list[dict[str, Any
                 "reason": f"Performed {len(http_events)} HTTP probes within 5 minutes",
                 "mitre_id": "T1595.003",
                 "mitre_name": "Wordlist Scanning",
+                "mitre_tactic": "Reconnaissance",
             }
         )
 
@@ -108,22 +140,26 @@ def evaluate_risk(events: list[dict[str, Any]]) -> tuple[int, list[dict[str, Any
                 "reason": "Attempted SSH authentication against deception host",
                 "mitre_id": "T1110",
                 "mitre_name": "Brute Force",
+                "mitre_tactic": "Credential Access",
             }
         )
 
-    ssh_recon_hit = any(
-        ev.get("event_type") == "ssh_command"
-        and _is_ssh_recon_command(str((ev.get("details") or {}).get("command", "")))
+    recon_commands = [
+        str((ev.get("details") or {}).get("command", ""))
         for ev in events
-    )
-    if ssh_recon_hit:
+        if ev.get("event_type") == "ssh_command"
+        and _is_ssh_recon_command(str((ev.get("details") or {}).get("command", "")))
+    ]
+    if recon_commands:
+        mitre_id, mitre_name, mitre_tactic = _ssh_command_mitre(recon_commands)
         triggered.append(
             {
                 "rule_id": "ssh_post_login_recon",
                 "points": 45,
                 "reason": "Executed post-login SSH discovery or payload download command",
-                "mitre_id": "T1059 / T1082",
-                "mitre_name": "Command and Scripting Interpreter / System Information Discovery",
+                "mitre_id": mitre_id,
+                "mitre_name": mitre_name,
+                "mitre_tactic": mitre_tactic,
             }
         )
 
@@ -140,6 +176,27 @@ def evaluate_risk(events: list[dict[str, Any]]) -> tuple[int, list[dict[str, Any
                 "reason": "Probed SMB network file shares",
                 "mitre_id": "T1021.002",
                 "mitre_name": "SMB/Windows Admin Shares",
+                "mitre_tactic": "Lateral Movement",
+            }
+        )
+
+    distinct_protocols = sorted(
+        {
+            proto
+            for ev in events
+            if (proto := _event_protocol_family(ev)) is not None
+        }
+    )
+    if len(distinct_protocols) >= 2:
+        proto_label = " + ".join(p.upper() for p in distinct_protocols)
+        triggered.append(
+            {
+                "rule_id": "multi_protocol_lateral_movement",
+                "points": 20,
+                "reason": f"Lateral-movement activity correlated across {proto_label}",
+                "mitre_id": "T1021",
+                "mitre_name": "Remote Services",
+                "mitre_tactic": "Lateral Movement",
             }
         )
 
@@ -186,16 +243,18 @@ def extract_iocs(events: list[dict[str, Any]]) -> dict[str, list[str]]:
             for share in shares:
                 _append_unique(iocs["shares"], share)
 
-        for raw_str in details.get("extracted_strings", []) if isinstance(details.get("extracted_strings"), list) else []:
-            if isinstance(raw_str, str):
-                for found_ip in IPV4_RE.findall(raw_str):
-                    _append_unique(iocs["ips"], found_ip)
+        extracted_strings = details.get("extracted_strings")
+        if isinstance(extracted_strings, list):
+            for raw_str in extracted_strings:
+                if isinstance(raw_str, str):
+                    for found_ip in IPV4_RE.findall(raw_str):
+                        _append_unique(iocs["ips"], found_ip)
 
     return iocs
 
 
 def extract_mitre_tags(triggered_rules: list[dict[str, Any]]) -> list[dict[str, str]]:
-    """Build unique MITRE ATT&CK tags from triggered scoring rules."""
+    """Build unique ATT&CK v20.1 tags from triggered scoring rules."""
     tags: list[dict[str, str]] = []
     seen: set[str] = set()
     for rule in triggered_rules:
@@ -206,6 +265,7 @@ def extract_mitre_tags(triggered_rules: list[dict[str, Any]]) -> list[dict[str, 
                 {
                     "id": mitre_id,
                     "name": str(rule["mitre_name"]),
+                    "tactic": str(rule.get("mitre_tactic", "")),
                 }
             )
     return tags
@@ -216,8 +276,11 @@ def build_owner_summary(
     iocs: dict[str, list[str]],
     triggered_rules: list[dict[str, Any]],
     status: str | None,
+    risk_tier: str | None = None,
 ) -> str:
-    """Create a 1-2 sentence plain-English summary of attacker activity and response."""
+    """Create a 1-2 sentence jargon-free summary using friendly device names."""
+    device_name = resolve_friendly_name(source_ip)
+    protected_name = resolve_friendly_name(PROTECTED_SERVER_IP)
     rule_ids = {r["rule_id"] for r in triggered_rules}
     behaviors: list[str] = []
 
@@ -248,24 +311,29 @@ def build_owner_summary(
     else:
         activity_phrase = ", ".join(behaviors[:-1]) + f", and {behaviors[-1]}"
 
-    first_sentence = f"Device {source_ip} {activity_phrase}."
+    first_sentence = f"{device_name} {activity_phrase}."
 
     if status == "auto_quarantined":
         second_sentence = (
-            f"It was automatically blocked from reaching the protected server ({PROTECTED_SERVER_IP})."
+            f"HMG automatically stopped it from reaching {protected_name}. "
+            "Use Undo if this activity was expected."
         )
     elif status == "quarantined":
         second_sentence = (
-            f"An administrator blocked it from reaching the protected server ({PROTECTED_SERVER_IP})."
+            f"Staff blocked it from reaching {protected_name}."
+        )
+    elif status == "released":
+        second_sentence = f"Access to {protected_name} has been restored."
+    elif status == "dismissed":
+        second_sentence = "This alert was reviewed and dismissed."
+    elif risk_tier == "noise":
+        second_sentence = (
+            "Low-risk activity logged for technical review only."
         )
     elif status == "pending_approval":
         second_sentence = (
-            "It has been flagged for your review before blocking access to the protected server."
+            f"Please review and choose Block or Dismiss before it can reach {protected_name}."
         )
-    elif status == "released":
-        second_sentence = "Its network block has been lifted by an administrator."
-    elif status == "dismissed":
-        second_sentence = "This alert was reviewed and dismissed."
     else:
         second_sentence = "Activity is currently being monitored at low risk."
 
@@ -292,13 +360,19 @@ def analyze_incident_events(
     events: list[dict[str, Any]],
     status: str | None = None,
 ) -> dict[str, Any]:
-    """Compute risk score, breakdown, IOCs, MITRE tags, and owner summary."""
+    """Compute risk score, tier, breakdown, IOCs, MITRE tags, and owner summary."""
     risk_score, risk_breakdown = evaluate_risk(events)
+    risk_tier = classify_risk_tier(risk_score)
     iocs = extract_iocs(events)
     mitre_tags = extract_mitre_tags(risk_breakdown)
-    owner_summary = build_owner_summary(source_ip, iocs, risk_breakdown, status)
+    friendly_name = resolve_friendly_name(source_ip)
+    owner_summary = build_owner_summary(
+        source_ip, iocs, risk_breakdown, status, risk_tier=risk_tier
+    )
     return {
+        "friendly_name": friendly_name,
         "risk_score": risk_score,
+        "risk_tier": risk_tier,
         "risk_breakdown": risk_breakdown,
         "mitre_tags": mitre_tags,
         "iocs": iocs,
@@ -335,18 +409,21 @@ def process_event(
         event_dt - timedelta(seconds=CORRELATION_WINDOW_SECONDS)
     ).isoformat().replace("+00:00", "Z")
     zone = "lan" if event.source_ip.startswith("10.10.10.") else "external"
+    mac_address = lookup_mac_address(event.source_ip)
+    friendly_name = resolve_friendly_name(event.source_ip)
 
     conn = get_connection(db_path)
     try:
         with conn:
             conn.execute(
                 """
-                INSERT INTO devices (ip_address, zone, status, first_seen, last_seen)
-                VALUES (?, ?, 'active', ?, ?)
+                INSERT INTO devices (ip_address, mac_address, zone, status, first_seen, last_seen)
+                VALUES (?, ?, ?, 'active', ?, ?)
                 ON CONFLICT(ip_address) DO UPDATE SET
+                    mac_address = COALESCE(excluded.mac_address, devices.mac_address),
                     last_seen = excluded.last_seen
                 """,
-                (event.source_ip, zone, event_ts, event_ts),
+                (event.source_ip, mac_address, zone, event_ts, event_ts),
             )
 
             cursor = conn.execute(
@@ -395,18 +472,20 @@ def process_event(
             ).fetchone()
 
         risk_score, risk_breakdown = evaluate_risk(correlated_events)
+        risk_tier = classify_risk_tier(risk_score)
         iocs = extract_iocs(correlated_events)
         mitre_tags = extract_mitre_tags(risk_breakdown)
         auto_block = get_auto_block_enabled(db_path)
 
         append_audit(
-            actor=event.honeypot_service,
+            actor=f"sensor:{event.honeypot_service}",
             action="event_received",
             payload={
                 "event_id": event_id,
                 "source_ip": event.source_ip,
                 "event_type": event.event_type,
                 "risk_score": risk_score,
+                "risk_tier": risk_tier,
             },
             db_path=db_path,
         )
@@ -414,180 +493,204 @@ def process_event(
         incident_payload: dict[str, Any] | None = None
         quarantine_result: dict[str, Any] | None = None
 
-        if risk_score >= 40 or open_incident is not None:
-            if open_incident is not None and open_incident["status"] in (
-                "auto_quarantined",
-                "quarantined",
-            ):
-                target_status = open_incident["status"]
-            elif risk_score >= 70 and auto_block:
-                target_status = "auto_quarantined"
-            else:
-                target_status = "pending_approval"
+        # 3-tier policy: noise (0-39) is logged as an incident for Detective View,
+        # filtered out when GET /api/incidents?view=owner is requested.
+        if open_incident is not None and open_incident["status"] in (
+            "auto_quarantined",
+            "quarantined",
+        ):
+            target_status = open_incident["status"]
+        elif risk_tier == "high" and auto_block:
+            target_status = "auto_quarantined"
+        else:
+            target_status = "pending_approval"
 
-            severity = (
-                "critical"
-                if risk_score >= 80
-                else ("high" if risk_score >= 70 else "medium")
-            )
-            owner_summary = build_owner_summary(
-                event.source_ip, iocs, risk_breakdown, target_status
-            )
+        if risk_tier == "high":
+            severity = "critical" if risk_score >= 80 else "high"
+        elif risk_tier == "medium":
+            severity = "medium"
+        else:
+            severity = "low"
 
-            if target_status == "auto_quarantined":
-                try:
-                    quarantine_result = quarantine_ip(
-                        event.source_ip,
-                        reason=owner_summary,
-                    )
-                except ValueError as exc:
-                    logger.warning(
-                        "Cannot auto-quarantine %s (%s); falling back to pending_approval",
-                        event.source_ip,
-                        exc,
-                    )
-                    target_status = "pending_approval"
-                    owner_summary = build_owner_summary(
-                        event.source_ip, iocs, risk_breakdown, target_status
-                    )
+        owner_summary = build_owner_summary(
+            event.source_ip, iocs, risk_breakdown, target_status, risk_tier=risk_tier
+        )
 
-            conn2 = get_connection(db_path)
+        if target_status == "auto_quarantined":
             try:
-                with conn2:
-                    if open_incident is None:
-                        first_seen = correlated_events[0]["timestamp"]
-                        decided_by = "system" if target_status == "auto_quarantined" else None
-                        decided_at = now_iso if target_status == "auto_quarantined" else None
-                        inc_cursor = conn2.execute(
-                            """
-                            INSERT INTO incidents (
-                                source_ip, status, severity, reason, event_count,
-                                first_seen, last_seen, decided_by, decided_at
-                            )
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                event.source_ip,
-                                target_status,
-                                severity,
-                                owner_summary,
-                                len(correlated_events),
-                                first_seen,
-                                event_ts,
-                                decided_by,
-                                decided_at,
-                            ),
-                        )
-                        incident_id = int(inc_cursor.lastrowid)
-                    else:
-                        incident_id = int(open_incident["id"])
-                        decided_by = (
-                            open_incident["decided_by"]
-                            or ("system" if target_status == "auto_quarantined" else None)
-                        )
-                        decided_at = (
-                            open_incident["decided_at"]
-                            or (now_iso if target_status == "auto_quarantined" else None)
-                        )
-                        conn2.execute(
-                            """
-                            UPDATE incidents
-                            SET status = ?, severity = ?, reason = ?,
-                                event_count = ?, last_seen = ?,
-                                decided_by = ?, decided_at = ?
-                            WHERE id = ?
-                            """,
-                            (
-                                target_status,
-                                severity,
-                                owner_summary,
-                                len(correlated_events),
-                                event_ts,
-                                decided_by,
-                                decided_at,
-                                incident_id,
-                            ),
-                        )
+                quarantine_result = quarantine_ip(
+                    event.source_ip,
+                    reason=owner_summary,
+                )
+            except ValueError as exc:
+                logger.warning(
+                    "Cannot auto-quarantine %s (%s); falling back to pending_approval",
+                    event.source_ip,
+                    exc,
+                )
+                target_status = "pending_approval"
+                owner_summary = build_owner_summary(
+                    event.source_ip,
+                    iocs,
+                    risk_breakdown,
+                    target_status,
+                    risk_tier=risk_tier,
+                )
 
-                    window_ids = [ev["id"] for ev in correlated_events]
-                    placeholders = ",".join("?" for _ in window_ids)
-                    conn2.execute(
-                        f"""
-                        UPDATE events
-                        SET incident_id = ?
-                        WHERE id IN ({placeholders}) AND incident_id IS NULL
-                        """,
-                        [incident_id, *window_ids],
+        conn2 = get_connection(db_path)
+        try:
+            with conn2:
+                if open_incident is None:
+                    first_seen = correlated_events[0]["timestamp"]
+                    decided_by = (
+                        "system:auto-block"
+                        if target_status == "auto_quarantined"
+                        else None
                     )
-
-                    if quarantine_result is not None and quarantine_result["action"] == "quarantined":
-                        handle_str = (
-                            str(quarantine_result["handle"])
-                            if quarantine_result.get("handle") is not None
+                    decided_at = (
+                        now_iso if target_status == "auto_quarantined" else None
+                    )
+                    inc_cursor = conn2.execute(
+                        """
+                        INSERT INTO incidents (
+                            source_ip, status, severity, reason, event_count,
+                            first_seen, last_seen, decided_by, decided_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            event.source_ip,
+                            target_status,
+                            severity,
+                            owner_summary,
+                            len(correlated_events),
+                            first_seen,
+                            event_ts,
+                            decided_by,
+                            decided_at,
+                        ),
+                    )
+                    incident_id = int(inc_cursor.lastrowid)
+                else:
+                    incident_id = int(open_incident["id"])
+                    decided_by = (
+                        open_incident["decided_by"]
+                        or (
+                            "system:auto-block"
+                            if target_status == "auto_quarantined"
                             else None
                         )
-                        conn2.execute(
-                            """
-                            INSERT INTO quarantines (
-                                incident_id, ip_address, status, rule_handle,
-                                reason, created_at, created_by
-                            )
-                            VALUES (?, ?, 'auto_quarantined', ?, ?, ?, 'system')
-                            """,
-                            (
-                                incident_id,
-                                event.source_ip,
-                                handle_str,
-                                owner_summary,
-                                now_iso,
-                            ),
-                        )
-                        conn2.execute(
-                            "UPDATE devices SET status = 'quarantined' WHERE ip_address = ?",
-                            (event.source_ip,),
-                        )
+                    )
+                    decided_at = (
+                        open_incident["decided_at"]
+                        or (now_iso if target_status == "auto_quarantined" else None)
+                    )
+                    conn2.execute(
+                        """
+                        UPDATE incidents
+                        SET status = ?, severity = ?, reason = ?,
+                            event_count = ?, last_seen = ?,
+                            decided_by = ?, decided_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            target_status,
+                            severity,
+                            owner_summary,
+                            len(correlated_events),
+                            event_ts,
+                            decided_by,
+                            decided_at,
+                            incident_id,
+                        ),
+                    )
 
-                    inc_row = conn2.execute(
-                        "SELECT * FROM incidents WHERE id = ?", (incident_id,)
-                    ).fetchone()
-                    incident_payload = {
-                        "id": int(inc_row["id"]),
-                        "source_ip": inc_row["source_ip"],
-                        "status": inc_row["status"],
-                        "severity": inc_row["severity"],
-                        "reason": inc_row["reason"],
-                        "event_count": int(inc_row["event_count"]),
-                        "first_seen": inc_row["first_seen"],
-                        "last_seen": inc_row["last_seen"],
-                        "decided_by": inc_row["decided_by"],
-                        "decided_at": inc_row["decided_at"],
-                        "risk_score": risk_score,
-                        "risk_breakdown": risk_breakdown,
-                        "mitre_tags": mitre_tags,
-                        "iocs": iocs,
-                        "owner_summary": owner_summary,
-                    }
-            finally:
-                conn2.close()
-
-            if quarantine_result is not None and quarantine_result["action"] == "quarantined":
-                append_audit(
-                    actor="engine",
-                    action="auto_quarantined",
-                    payload={
-                        "incident_id": incident_payload["id"],
-                        "ip": event.source_ip,
-                        "risk_score": risk_score,
-                        "handle": quarantine_result.get("handle"),
-                        "mitre_ids": [t["id"] for t in mitre_tags],
-                    },
-                    db_path=db_path,
+                window_ids = [ev["id"] for ev in correlated_events]
+                placeholders = ",".join("?" for _ in window_ids)
+                conn2.execute(
+                    f"""
+                    UPDATE events
+                    SET incident_id = ?
+                    WHERE id IN ({placeholders}) AND incident_id IS NULL
+                    """,
+                    [incident_id, *window_ids],
                 )
+
+                if (
+                    quarantine_result is not None
+                    and quarantine_result["action"] == "quarantined"
+                ):
+                    conn2.execute(
+                        """
+                        INSERT INTO quarantines (
+                            incident_id, ip_address, status, rule_handle,
+                            reason, created_at, created_by
+                        )
+                        VALUES (?, ?, 'auto_quarantined', ?, ?, ?, 'system:auto-block')
+                        """,
+                        (
+                            incident_id,
+                            event.source_ip,
+                            f"{quarantine_result.get('set', 'quarantined_ips')}:{event.source_ip}",
+                            owner_summary,
+                            now_iso,
+                        ),
+                    )
+                    conn2.execute(
+                        "UPDATE devices SET status = 'quarantined' WHERE ip_address = ?",
+                        (event.source_ip,),
+                    )
+
+                inc_row = conn2.execute(
+                    "SELECT * FROM incidents WHERE id = ?", (incident_id,)
+                ).fetchone()
+                incident_payload = {
+                    "id": int(inc_row["id"]),
+                    "source_ip": inc_row["source_ip"],
+                    "friendly_name": friendly_name,
+                    "status": inc_row["status"],
+                    "severity": inc_row["severity"],
+                    "reason": inc_row["reason"],
+                    "event_count": int(inc_row["event_count"]),
+                    "first_seen": inc_row["first_seen"],
+                    "last_seen": inc_row["last_seen"],
+                    "decided_by": inc_row["decided_by"],
+                    "decided_at": inc_row["decided_at"],
+                    "risk_score": risk_score,
+                    "risk_tier": risk_tier,
+                    "risk_breakdown": risk_breakdown,
+                    "mitre_tags": mitre_tags,
+                    "iocs": iocs,
+                    "owner_summary": owner_summary,
+                }
+        finally:
+            conn2.close()
+
+        if (
+            quarantine_result is not None
+            and quarantine_result["action"] == "quarantined"
+        ):
+            append_audit(
+                actor="system:auto-block",
+                action="auto_quarantined",
+                payload={
+                    "incident_id": incident_payload["id"],
+                    "ip": event.source_ip,
+                    "friendly_name": friendly_name,
+                    "risk_score": risk_score,
+                    "risk_tier": risk_tier,
+                    "timeout_seconds": quarantine_result.get("timeout_seconds"),
+                    "mitre_ids": [t["id"] for t in mitre_tags],
+                },
+                db_path=db_path,
+            )
 
         return {
             "event_id": event_id,
             "source_ip": event.source_ip,
+            "friendly_name": friendly_name,
             "risk_score": risk_score,
+            "risk_tier": risk_tier,
             "risk_breakdown": risk_breakdown,
             "mitre_tags": mitre_tags,
             "iocs": iocs,

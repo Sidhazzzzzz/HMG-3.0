@@ -94,7 +94,9 @@ def test_http_decoy_admin_and_env_emit_valid_events(
     assert captured_backend_posts[2][1]["event_type"] == "http_credential_probe"
     assert captured_backend_posts[2][1]["details"]["credentials"] == {
         "username": "admin",
-        "password": "synthetic-test-password",
+        "password": "[REDACTED]",
+        "password_redacted": True,
+        "password_length": len("synthetic-test-password"),
     }
 
 
@@ -156,7 +158,9 @@ def test_ssh_decoy_emits_login_and_command_events(
 
     assert login_event.event_type == "ssh_login_attempt"
     assert login_event.details["username"] == "attacker"
-    assert login_event.details["password"] == "synthetic-password"
+    assert "password" not in login_event.details
+    assert login_event.details["password_redacted"] is True
+    assert login_event.details["password_length"] == len("synthetic-password")
     assert login_event.details["session_id"]
 
     assert cmd_event.event_type == "ssh_command"

@@ -1,4 +1,4 @@
-"""Strict IPv4 validation and nftables microsegmentation containment."""
+"""Strict IPv4 validation and kernel-native nftables set containment."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import subprocess
+import time
 from typing import Any
 
 logger = logging.getLogger("hmg.containment")
@@ -16,14 +17,25 @@ PROTECTED_SERVER_IP = "10.10.20.50"
 FORBIDDEN_IPS = frozenset({"10.10.10.1", "10.10.20.1", PROTECTED_SERVER_IP})
 NFT_TABLE_FAMILY = "inet"
 NFT_TABLE_NAME = "hmg_guard"
+NFT_SET_NAME = "quarantined_ips"
 NFT_CHAIN_NAME = "forward"
+DEFAULT_TIMEOUT_SECONDS = 3600
 
-_DRY_RUN_RULES: list[dict[str, Any]] = []
-_DRY_RUN_NEXT_HANDLE = 1
+_DRY_RUN_SET: dict[str, dict[str, Any]] = {}
 
-_HANDLE_RE = re.compile(r"#\s*handle\s+(\d+)\s*$")
-_SADDR_RE = re.compile(r"\bip\s+saddr\s+(\d+\.\d+\.\d+\.\d+)\b")
-_COMMENT_RE = re.compile(r'comment\s+"([^"]+)"')
+_SET_BLOCK_RE = re.compile(
+    r"set\s+quarantined_ips\s*\{(.*?)\n\s*\}",
+    re.DOTALL,
+)
+_ELEMENTS_BLOCK_RE = re.compile(
+    r"elements\s*=\s*\{([^}]*)\}",
+    re.DOTALL,
+)
+_ELEMENT_ENTRY_RE = re.compile(
+    r"(?P<ip>\d+\.\d+\.\d+\.\d+)"
+    r"(?:\s+timeout\s+(?P<timeout>[0-9a-zA-Z]+))?"
+    r"(?:\s+expires\s+(?P<expires>[0-9a-zA-Z]+))?"
+)
 
 
 def is_dry_run(dry_run: bool | None = None) -> bool:
@@ -38,10 +50,29 @@ def is_dry_run(dry_run: bool | None = None) -> bool:
 
 
 def reset_dry_run_rules() -> None:
-    """Clear in-memory dry-run nftables state (intended for tests)."""
-    global _DRY_RUN_NEXT_HANDLE
-    _DRY_RUN_RULES.clear()
-    _DRY_RUN_NEXT_HANDLE = 1
+    """Clear in-memory dry-run nftables set state (intended for tests)."""
+    _DRY_RUN_SET.clear()
+
+
+def _prune_expired_dry_run() -> None:
+    now = time.time()
+    expired = [ip for ip, meta in _DRY_RUN_SET.items() if meta["expires_at"] <= now]
+    for ip in expired:
+        _DRY_RUN_SET.pop(ip, None)
+
+
+def _format_duration(seconds: int) -> str:
+    remaining = max(0, int(seconds))
+    hours, rem = divmod(remaining, 3600)
+    minutes, secs = divmod(rem, 60)
+    parts: list[str] = []
+    if hours:
+        parts.append(f"{hours}h")
+    if minutes:
+        parts.append(f"{minutes}m")
+    if secs or not parts:
+        parts.append(f"{secs}s")
+    return "".join(parts)
 
 
 def validate_target_ip(ip: str) -> str:
@@ -76,100 +107,135 @@ def validate_target_ip(ip: str) -> str:
     return normalized
 
 
-def parse_nft_chain_output(output: str) -> list[dict[str, Any]]:
-    """Parse ``nft -a list chain inet hmg_guard forward`` stdout into rule dicts."""
-    rules: list[dict[str, Any]] = []
-    for raw_line in output.splitlines():
-        line = raw_line.strip()
-        if "handle" not in line or "ip saddr" not in line:
+def parse_nft_set_elements(table_output: str) -> list[dict[str, Any]]:
+    """Parse active elements and timeouts from ``nft list table inet hmg_guard``."""
+    set_match = _SET_BLOCK_RE.search(table_output)
+    search_scope = set_match.group(1) if set_match else table_output
+    elements_match = _ELEMENTS_BLOCK_RE.search(search_scope)
+    if not elements_match:
+        return []
+
+    raw_elements = elements_match.group(1)
+    parsed: list[dict[str, Any]] = []
+    for entry in raw_elements.split(","):
+        cleaned = entry.strip()
+        if not cleaned:
             continue
-        handle_match = _HANDLE_RE.search(line)
-        if not handle_match:
+        match = _ELEMENT_ENTRY_RE.search(cleaned)
+        if not match:
             continue
-        saddr_match = _SADDR_RE.search(line)
-        comment_match = _COMMENT_RE.search(line)
-        rules.append(
+        ip = match.group("ip")
+        timeout = match.group("timeout")
+        expires = match.group("expires")
+        parsed.append(
             {
-                "handle": int(handle_match.group(1)),
-                "raw": line,
-                "ip": saddr_match.group(1) if saddr_match else None,
-                "comment": comment_match.group(1) if comment_match else None,
+                "ip": ip,
+                "timeout": timeout,
+                "expires": expires,
+                "set": NFT_SET_NAME,
+                "comment": f"hmg_quarantine_{ip}",
+                "raw": cleaned,
             }
         )
-    return rules
+    return parsed
 
 
-def get_active_rules(dry_run: bool | None = None) -> list[dict[str, Any]]:
-    """Return active firewall rules in ``inet hmg_guard forward``."""
+def list_table_ruleset(dry_run: bool | None = None) -> str:
+    """Return live output of ``nft list table inet hmg_guard``."""
     if is_dry_run(dry_run):
-        return [dict(rule) for rule in _DRY_RUN_RULES]
+        _prune_expired_dry_run()
+        now = time.time()
+        formatted_entries: list[str] = []
+        for ip in sorted(_DRY_RUN_SET):
+            meta = _DRY_RUN_SET[ip]
+            timeout_str = _format_duration(meta["timeout_seconds"])
+            expires_str = _format_duration(int(meta["expires_at"] - now))
+            formatted_entries.append(
+                f"{ip} timeout {timeout_str} expires {expires_str}"
+            )
+        elements_line = ""
+        if formatted_entries:
+            elements_line = f"\n\t\telements = {{ {', '.join(formatted_entries)} }}"
+        return (
+            f"table {NFT_TABLE_FAMILY} {NFT_TABLE_NAME} {{\n"
+            f"\tset {NFT_SET_NAME} {{\n"
+            "\t\ttype ipv4_addr\n"
+            "\t\tflags timeout\n"
+            f"\t\ttimeout 1h{elements_line}\n"
+            "\t}\n"
+            f"\tchain {NFT_CHAIN_NAME} {{\n"
+            "\t\ttype filter hook forward priority filter; policy accept;\n"
+            f"\t\tip saddr @{NFT_SET_NAME} ip daddr {PROTECTED_SERVER_IP} drop\n"
+            "\t}\n"
+            "}"
+        )
 
     cmd = [
         "sudo",
         "-n",
         "nft",
-        "-a",
         "list",
-        "chain",
+        "table",
         NFT_TABLE_FAMILY,
         NFT_TABLE_NAME,
-        NFT_CHAIN_NAME,
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
-    return parse_nft_chain_output(proc.stdout)
+    return proc.stdout
+
+
+def get_active_rules(dry_run: bool | None = None) -> list[dict[str, Any]]:
+    """Return active quarantined IP entries inside ``inet hmg_guard quarantined_ips``."""
+    table_output = list_table_ruleset(dry_run=dry_run)
+    return parse_nft_set_elements(table_output)
 
 
 def quarantine_ip(
     ip: str,
     reason: str = "",
-    ttl_seconds: int = 3600,
+    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+    ttl_seconds: int | None = None,
     dry_run: bool | None = None,
 ) -> dict[str, Any]:
-    """Block ``ip`` from reaching ``10.10.20.50`` via nftables (idempotent)."""
-    global _DRY_RUN_NEXT_HANDLE
+    """Add ``ip`` to ``inet hmg_guard quarantined_ips`` with an atomic kernel timeout."""
     validated_ip = validate_target_ip(ip)
-    comment = f"hmg_quarantine_{validated_ip}"
+    effective_timeout = int(ttl_seconds if ttl_seconds is not None else timeout_seconds)
+    if effective_timeout < 1:
+        raise ValueError("timeout_seconds must be at least 1")
+
     use_dry_run = is_dry_run(dry_run)
 
-    existing_rules = get_active_rules(dry_run=use_dry_run)
-    for rule in existing_rules:
-        if rule.get("comment") == comment or rule.get("ip") == validated_ip:
-            logger.info("IP %s already quarantined (handle=%s)", validated_ip, rule.get("handle"))
+    if use_dry_run:
+        _prune_expired_dry_run()
+        if validated_ip in _DRY_RUN_SET:
+            existing = _DRY_RUN_SET[validated_ip]
+            logger.info("[DRY-RUN] IP %s already in %s", validated_ip, NFT_SET_NAME)
             return {
                 "ip": validated_ip,
                 "action": "already_quarantined",
-                "handle": rule.get("handle"),
-                "comment": comment,
+                "set": NFT_SET_NAME,
+                "timeout_seconds": existing["timeout_seconds"],
                 "reason": reason,
-                "ttl_seconds": ttl_seconds,
-                "dry_run": use_dry_run,
+                "dry_run": True,
             }
 
-    if use_dry_run:
-        handle = _DRY_RUN_NEXT_HANDLE
-        _DRY_RUN_NEXT_HANDLE += 1
-        raw = (
-            f"ip saddr {validated_ip} ip daddr {PROTECTED_SERVER_IP} "
-            f'drop comment "{comment}" # handle {handle}'
+        _DRY_RUN_SET[validated_ip] = {
+            "ip": validated_ip,
+            "timeout_seconds": effective_timeout,
+            "expires_at": time.time() + effective_timeout,
+            "reason": reason,
+        }
+        logger.info(
+            "[DRY-RUN] Added %s timeout %ss to %s",
+            validated_ip,
+            effective_timeout,
+            NFT_SET_NAME,
         )
-        _DRY_RUN_RULES.append(
-            {
-                "handle": handle,
-                "raw": raw,
-                "ip": validated_ip,
-                "comment": comment,
-                "reason": reason,
-                "ttl_seconds": ttl_seconds,
-            }
-        )
-        logger.info("[DRY-RUN] Quarantined %s (handle=%s)", validated_ip, handle)
         return {
             "ip": validated_ip,
             "action": "quarantined",
-            "handle": handle,
-            "comment": comment,
+            "set": NFT_SET_NAME,
+            "timeout_seconds": effective_timeout,
             "reason": reason,
-            "ttl_seconds": ttl_seconds,
             "dry_run": True,
         }
 
@@ -178,89 +244,117 @@ def quarantine_ip(
         "-n",
         "nft",
         "add",
-        "rule",
+        "element",
         NFT_TABLE_FAMILY,
         NFT_TABLE_NAME,
-        NFT_CHAIN_NAME,
-        "ip",
-        "saddr",
+        NFT_SET_NAME,
+        "{",
         validated_ip,
-        "ip",
-        "daddr",
-        PROTECTED_SERVER_IP,
-        "drop",
-        "comment",
-        comment,
+        "timeout",
+        f"{effective_timeout}s",
+        "}",
     ]
-    subprocess.run(cmd, capture_output=True, text=True, check=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        stderr = (proc.stderr or "").lower()
+        if "file exists" in stderr or "already exists" in stderr:
+            logger.info("IP %s already present in %s", validated_ip, NFT_SET_NAME)
+            return {
+                "ip": validated_ip,
+                "action": "already_quarantined",
+                "set": NFT_SET_NAME,
+                "timeout_seconds": effective_timeout,
+                "reason": reason,
+                "dry_run": False,
+            }
+        raise subprocess.CalledProcessError(
+            proc.returncode, cmd, output=proc.stdout, stderr=proc.stderr
+        )
 
-    handle: int | None = None
-    for rule in get_active_rules(dry_run=False):
-        if rule.get("comment") == comment:
-            handle = rule.get("handle")
-            break
-
-    logger.info("Quarantined %s via nftables (handle=%s)", validated_ip, handle)
+    logger.info(
+        "Added %s timeout %ss to %s %s.%s",
+        validated_ip,
+        effective_timeout,
+        NFT_TABLE_FAMILY,
+        NFT_TABLE_NAME,
+        NFT_SET_NAME,
+    )
     return {
         "ip": validated_ip,
         "action": "quarantined",
-        "handle": handle,
-        "comment": comment,
+        "set": NFT_SET_NAME,
+        "timeout_seconds": effective_timeout,
         "reason": reason,
-        "ttl_seconds": ttl_seconds,
         "dry_run": False,
     }
 
 
 def release_ip(ip: str, dry_run: bool | None = None) -> dict[str, Any]:
-    """Remove all quarantine nftables rules matching ``ip``."""
+    """Remove ``ip`` from ``inet hmg_guard quarantined_ips``."""
     validated_ip = validate_target_ip(ip)
-    comment = f"hmg_quarantine_{validated_ip}"
     use_dry_run = is_dry_run(dry_run)
 
-    active_rules = get_active_rules(dry_run=use_dry_run)
-    matching = [
-        rule
-        for rule in active_rules
-        if rule.get("comment") == comment
-    ]
-    removed_handles: list[int] = []
-
     if use_dry_run:
-        matching_handles = {int(rule["handle"]) for rule in matching}
-        _DRY_RUN_RULES[:] = [
-            rule for rule in _DRY_RUN_RULES if int(rule["handle"]) not in matching_handles
-        ]
-        removed_handles = sorted(matching_handles)
-        logger.info("[DRY-RUN] Released %s (handles=%s)", validated_ip, removed_handles)
+        _prune_expired_dry_run()
+        existed = _DRY_RUN_SET.pop(validated_ip, None) is not None
+        logger.info(
+            "[DRY-RUN] Released %s from %s (removed=%s)",
+            validated_ip,
+            NFT_SET_NAME,
+            existed,
+        )
         return {
             "ip": validated_ip,
             "action": "released",
-            "removed_handles": removed_handles,
+            "set": NFT_SET_NAME,
+            "removed": existed,
             "dry_run": True,
         }
 
-    for rule in matching:
-        handle = int(rule["handle"])
-        cmd = [
-            "sudo",
-            "-n",
-            "nft",
-            "delete",
-            "rule",
-            NFT_TABLE_FAMILY,
-            NFT_TABLE_NAME,
-            NFT_CHAIN_NAME,
-            "handle",
-            str(handle),
-        ]
-        subprocess.run(cmd, capture_output=True, text=True, check=True)
-        removed_handles.append(handle)
+    cmd = [
+        "sudo",
+        "-n",
+        "nft",
+        "delete",
+        "element",
+        NFT_TABLE_FAMILY,
+        NFT_TABLE_NAME,
+        NFT_SET_NAME,
+        "{",
+        validated_ip,
+        "}",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        stderr = (proc.stderr or "").lower()
+        if (
+            "no such file or directory" in stderr
+            or "does not exist" in stderr
+            or "could not process rule" in stderr
+        ):
+            logger.info("IP %s was not present in %s", validated_ip, NFT_SET_NAME)
+            return {
+                "ip": validated_ip,
+                "action": "released",
+                "set": NFT_SET_NAME,
+                "removed": False,
+                "dry_run": False,
+            }
+        raise subprocess.CalledProcessError(
+            proc.returncode, cmd, output=proc.stdout, stderr=proc.stderr
+        )
 
-    logger.info("Released %s from nftables (handles=%s)", validated_ip, removed_handles)
+    logger.info(
+        "Deleted %s from %s %s.%s",
+        validated_ip,
+        NFT_TABLE_FAMILY,
+        NFT_TABLE_NAME,
+        NFT_SET_NAME,
+    )
     return {
         "ip": validated_ip,
         "action": "released",
-        "removed_handles": removed_handles,
+        "set": NFT_SET_NAME,
+        "removed": True,
         "dry_run": False,
     }

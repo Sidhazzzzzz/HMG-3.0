@@ -216,7 +216,8 @@ class DecoySSHServer(asyncssh.SSHServer):
             details={
                 "session_id": self._session_id,
                 "username": username,
-                "password": password,
+                "password_redacted": True,
+                "password_length": len(password),
             },
         )
         asyncio.create_task(common.emit_event(event))

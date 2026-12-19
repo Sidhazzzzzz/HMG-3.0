@@ -1,4 +1,4 @@
-"""FastAPI backend, REST API, and WebSocket live stream for HMG 3.0."""
+"""FastAPI backend, REST API, RBAC auth, and WebSocket live stream for HMG 3.0."""
 
 from __future__ import annotations
 
@@ -7,11 +7,39 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import (
+    Depends,
+    FastAPI,
+    HTTPException,
+    Query,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from backend.containment import get_active_rules, quarantine_ip, release_ip
+from backend.auth import (
+    AuthUser,
+    authenticate_credentials,
+    create_token,
+    get_current_user,
+    get_token_ttl_seconds,
+    is_auth_disabled,
+    require_analyst,
+    require_owner,
+    verify_ingest_key,
+    verify_token,
+)
+from backend.containment import (
+    NFT_SET_NAME,
+    NFT_TABLE_FAMILY,
+    NFT_TABLE_NAME,
+    list_table_ruleset,
+    parse_nft_set_elements,
+    quarantine_ip,
+    release_ip,
+)
 from backend.db import (
     append_audit,
     canonical_json,
@@ -19,6 +47,7 @@ from backend.db import (
     init_db,
     verify_audit_chain,
 )
+from backend.devices import resolve_friendly_name
 from backend.engine import (
     analyze_incident_events,
     get_auto_block_enabled,
@@ -60,6 +89,14 @@ class ConnectionManager:
 
 
 ws_manager = ConnectionManager()
+
+
+class LoginRequest(BaseModel):
+    """Login payload supporting either owner PIN or analyst username/password."""
+
+    pin: str | None = None
+    username: str | None = None
+    password: str | None = None
 
 
 class AutoBlockToggleRequest(BaseModel):
@@ -134,6 +171,7 @@ def _enrich_incident(conn: Any, inc_row: Any, include_timeline: bool) -> dict[st
     payload = {
         "id": inc_id,
         "source_ip": source_ip,
+        "friendly_name": analysis["friendly_name"],
         "status": inc_row["status"],
         "severity": inc_row["severity"],
         "reason": inc_row["reason"] or analysis["owner_summary"],
@@ -143,6 +181,7 @@ def _enrich_incident(conn: Any, inc_row: Any, include_timeline: bool) -> dict[st
         "decided_by": inc_row["decided_by"],
         "decided_at": inc_row["decided_at"],
         "risk_score": analysis["risk_score"],
+        "risk_tier": analysis["risk_tier"],
         "risk_breakdown": analysis["risk_breakdown"],
         "mitre_tags": analysis["mitre_tags"],
         "iocs": analysis["iocs"],
@@ -155,12 +194,51 @@ def _enrich_incident(conn: Any, inc_row: Any, include_timeline: bool) -> dict[st
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
+    if not is_auth_disabled():
+        token = websocket.query_params.get("token")
+        if not token:
+            await websocket.close(code=1008)
+            return
+        try:
+            verify_token(token)
+        except ValueError:
+            await websocket.close(code=1008)
+            return
+
     await ws_manager.connect(websocket)
     try:
         while True:
             await websocket.receive_text()
     except WebSocketDisconnect:
         ws_manager.disconnect(websocket)
+
+
+@app.post("/api/auth/login")
+async def login(body: LoginRequest) -> dict[str, Any]:
+    user = authenticate_credentials(
+        pin=body.pin,
+        username=body.username,
+        password=body.password,
+    )
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid credentials",
+        )
+    ttl = get_token_ttl_seconds()
+    token = create_token(actor=user.actor, role=user.role, ttl_seconds=ttl)
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "actor": user.actor,
+        "role": user.role,
+        "expires_in": ttl,
+    }
+
+
+@app.get("/api/auth/me")
+async def auth_me(user: AuthUser = Depends(get_current_user)) -> dict[str, str]:
+    return {"actor": user.actor, "role": user.role}
 
 
 @app.get("/api/health")
@@ -174,16 +252,21 @@ async def health_check() -> dict[str, Any]:
 
 
 @app.post("/api/events", status_code=201)
-async def ingest_event(event: HoneypotEventIn) -> dict[str, Any]:
+async def ingest_event(
+    event: HoneypotEventIn,
+    _ingest_actor: str = Depends(verify_ingest_key),
+) -> dict[str, Any]:
     result = process_event(event)
     await ws_manager.broadcast(
         "event_received",
         {
             "event_id": result["event_id"],
             "source_ip": event.source_ip,
+            "friendly_name": result["friendly_name"],
             "honeypot_service": event.honeypot_service,
             "event_type": event.event_type,
             "risk_score": result["risk_score"],
+            "risk_tier": result["risk_tier"],
         },
     )
     if result["incident"] is not None:
@@ -197,6 +280,7 @@ async def ingest_event(event: HoneypotEventIn) -> dict[str, Any]:
 async def list_events(
     source_ip: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=1000),
+    _user: AuthUser = Depends(require_analyst),
 ) -> list[dict[str, Any]]:
     conn = get_connection()
     try:
@@ -216,7 +300,9 @@ async def list_events(
 
 
 @app.get("/api/devices")
-async def list_devices() -> list[dict[str, Any]]:
+async def list_devices(
+    _user: AuthUser = Depends(require_owner),
+) -> list[dict[str, Any]]:
     conn = get_connection()
     try:
         rows = conn.execute(
@@ -243,6 +329,8 @@ async def list_devices() -> list[dict[str, Any]]:
                 {
                     "id": int(row["id"]),
                     "ip_address": row["ip_address"],
+                    "friendly_name": resolve_friendly_name(row["ip_address"]),
+                    "mac_address": row["mac_address"],
                     "zone": row["zone"],
                     "status": row["status"],
                     "first_seen": row["first_seen"],
@@ -257,17 +345,26 @@ async def list_devices() -> list[dict[str, Any]]:
 
 
 @app.get("/api/incidents")
-async def list_incidents() -> list[dict[str, Any]]:
+async def list_incidents(
+    view: str | None = Query(default=None),
+    _user: AuthUser = Depends(require_owner),
+) -> list[dict[str, Any]]:
     conn = get_connection()
     try:
         rows = conn.execute("SELECT * FROM incidents ORDER BY id DESC").fetchall()
-        return [_enrich_incident(conn, row, include_timeline=False) for row in rows]
+        incidents = [_enrich_incident(conn, row, include_timeline=False) for row in rows]
+        if view == "owner":
+            return [inc for inc in incidents if inc["risk_tier"] != "noise"]
+        return incidents
     finally:
         conn.close()
 
 
 @app.get("/api/incidents/{incident_id}")
-async def get_incident(incident_id: int) -> dict[str, Any]:
+async def get_incident(
+    incident_id: int,
+    _user: AuthUser = Depends(require_owner),
+) -> dict[str, Any]:
     conn = get_connection()
     try:
         row = conn.execute(
@@ -281,8 +378,12 @@ async def get_incident(incident_id: int) -> dict[str, Any]:
 
 
 @app.post("/api/quarantine/{ip}")
-async def manual_quarantine(ip: str) -> dict[str, Any]:
-    reason = f"Manual quarantine enforced for {ip} by operator."
+async def manual_quarantine(
+    ip: str,
+    user: AuthUser = Depends(require_owner),
+) -> dict[str, Any]:
+    friendly_name = resolve_friendly_name(ip)
+    reason = f"{friendly_name} was manually blocked by {user.actor}."
     try:
         q_result = quarantine_ip(ip, reason=reason)
     except ValueError as exc:
@@ -306,7 +407,8 @@ async def manual_quarantine(ip: str) -> dict[str, Any]:
             inc_row = conn.execute(
                 """
                 SELECT * FROM incidents
-                WHERE source_ip = ? AND status IN ('pending_approval', 'auto_quarantined', 'quarantined')
+                WHERE source_ip = ?
+                  AND status IN ('pending_approval', 'auto_quarantined', 'quarantined')
                 ORDER BY id DESC
                 LIMIT 1
                 """,
@@ -317,10 +419,10 @@ async def manual_quarantine(ip: str) -> dict[str, Any]:
                 conn.execute(
                     """
                     UPDATE incidents
-                    SET status = 'quarantined', decided_by = 'admin', decided_at = ?
+                    SET status = 'quarantined', decided_by = ?, decided_at = ?
                     WHERE id = ?
                     """,
-                    (now_iso, incident_id),
+                    (user.actor, now_iso, incident_id),
                 )
             else:
                 cur = conn.execute(
@@ -329,27 +431,29 @@ async def manual_quarantine(ip: str) -> dict[str, Any]:
                         source_ip, status, severity, reason, event_count,
                         first_seen, last_seen, decided_by, decided_at
                     )
-                    VALUES (?, 'quarantined', 'high', ?, 0, ?, ?, 'admin', ?)
+                    VALUES (?, 'quarantined', 'high', ?, 0, ?, ?, ?, ?)
                     """,
-                    (ip, reason, now_iso, now_iso, now_iso),
+                    (ip, reason, now_iso, now_iso, user.actor, now_iso),
                 )
                 incident_id = int(cur.lastrowid)
 
             if q_result["action"] == "quarantined":
-                handle_str = (
-                    str(q_result["handle"])
-                    if q_result.get("handle") is not None
-                    else None
-                )
                 conn.execute(
                     """
                     INSERT INTO quarantines (
                         incident_id, ip_address, status, rule_handle,
                         reason, created_at, created_by
                     )
-                    VALUES (?, ?, 'quarantined', ?, ?, ?, 'admin')
+                    VALUES (?, ?, 'quarantined', ?, ?, ?, ?)
                     """,
-                    (incident_id, ip, handle_str, reason, now_iso),
+                    (
+                        incident_id,
+                        ip,
+                        f"{NFT_SET_NAME}:{ip}",
+                        reason,
+                        now_iso,
+                        user.actor,
+                    ),
                 )
 
             refreshed = conn.execute(
@@ -360,9 +464,14 @@ async def manual_quarantine(ip: str) -> dict[str, Any]:
         conn.close()
 
     append_audit(
-        actor="admin",
+        actor=user.actor,
         action="manual_quarantined",
-        payload={"ip": ip, "incident_id": updated_incident["id"], "handle": q_result.get("handle")},
+        payload={
+            "ip": ip,
+            "friendly_name": friendly_name,
+            "incident_id": updated_incident["id"],
+            "timeout_seconds": q_result.get("timeout_seconds"),
+        },
     )
     await ws_manager.broadcast("quarantine_changed", q_result)
     await ws_manager.broadcast("incident_updated", updated_incident)
@@ -370,7 +479,10 @@ async def manual_quarantine(ip: str) -> dict[str, Any]:
 
 
 @app.post("/api/release/{ip}")
-async def manual_release(ip: str) -> dict[str, Any]:
+async def manual_release(
+    ip: str,
+    user: AuthUser = Depends(require_owner),
+) -> dict[str, Any]:
     try:
         release_result = release_ip(ip)
     except ValueError as exc:
@@ -388,10 +500,10 @@ async def manual_release(ip: str) -> dict[str, Any]:
             conn.execute(
                 """
                 UPDATE quarantines
-                SET status = 'released', released_at = ?, released_by = 'admin'
+                SET status = 'released', released_at = ?, released_by = ?
                 WHERE ip_address = ? AND status IN ('auto_quarantined', 'quarantined')
                 """,
-                (now_iso, ip),
+                (now_iso, user.actor, ip),
             )
             target_rows = conn.execute(
                 """
@@ -406,10 +518,10 @@ async def manual_release(ip: str) -> dict[str, Any]:
                 conn.execute(
                     """
                     UPDATE incidents
-                    SET status = 'released', decided_by = 'admin', decided_at = ?
+                    SET status = 'released', decided_by = ?, decided_at = ?
                     WHERE id = ?
                     """,
-                    (now_iso, inc_id),
+                    (user.actor, now_iso, inc_id),
                 )
                 refreshed = conn.execute(
                     "SELECT * FROM incidents WHERE id = ?", (inc_id,)
@@ -421,11 +533,12 @@ async def manual_release(ip: str) -> dict[str, Any]:
         conn.close()
 
     append_audit(
-        actor="admin",
+        actor=user.actor,
         action="quarantine_released",
         payload={
             "ip": ip,
-            "removed_handles": release_result.get("removed_handles", []),
+            "friendly_name": resolve_friendly_name(ip),
+            "removed": release_result.get("removed"),
             "incident_ids": [inc["id"] for inc in updated_incidents],
         },
     )
@@ -436,7 +549,10 @@ async def manual_release(ip: str) -> dict[str, Any]:
 
 
 @app.post("/api/incidents/{incident_id}/dismiss")
-async def dismiss_incident(incident_id: int) -> dict[str, Any]:
+async def dismiss_incident(
+    incident_id: int,
+    user: AuthUser = Depends(require_owner),
+) -> dict[str, Any]:
     now_iso = utc_now_iso()
     conn = get_connection()
     try:
@@ -449,10 +565,10 @@ async def dismiss_incident(incident_id: int) -> dict[str, Any]:
             conn.execute(
                 """
                 UPDATE incidents
-                SET status = 'dismissed', decided_by = 'admin', decided_at = ?
+                SET status = 'dismissed', decided_by = ?, decided_at = ?
                 WHERE id = ?
                 """,
-                (now_iso, incident_id),
+                (user.actor, now_iso, incident_id),
             )
             refreshed = conn.execute(
                 "SELECT * FROM incidents WHERE id = ?", (incident_id,)
@@ -462,23 +578,38 @@ async def dismiss_incident(incident_id: int) -> dict[str, Any]:
         conn.close()
 
     append_audit(
-        actor="admin",
+        actor=user.actor,
         action="incident_dismissed",
-        payload={"incident_id": incident_id, "source_ip": updated["source_ip"]},
+        payload={
+            "incident_id": incident_id,
+            "source_ip": updated["source_ip"],
+            "friendly_name": updated["friendly_name"],
+        },
     )
     await ws_manager.broadcast("incident_updated", updated)
     return updated
 
 
 @app.get("/api/firewall/rules")
-async def list_firewall_rules() -> dict[str, Any]:
-    rules = get_active_rules()
-    return {"rules": rules, "count": len(rules)}
+async def list_firewall_rules(
+    _user: AuthUser = Depends(require_analyst),
+) -> dict[str, Any]:
+    raw_output = list_table_ruleset()
+    elements = parse_nft_set_elements(raw_output)
+    return {
+        "table": f"{NFT_TABLE_FAMILY} {NFT_TABLE_NAME}",
+        "set": NFT_SET_NAME,
+        "raw": raw_output,
+        "rules": elements,
+        "elements": elements,
+        "count": len(elements),
+    }
 
 
 @app.get("/api/audit")
 async def list_audit_records(
     limit: int = Query(default=200, ge=1, le=1000),
+    _user: AuthUser = Depends(require_analyst),
 ) -> list[dict[str, Any]]:
     conn = get_connection()
     try:
@@ -502,12 +633,16 @@ async def list_audit_records(
 
 
 @app.get("/api/audit/verify")
-async def verify_audit() -> dict[str, Any]:
+async def verify_audit(
+    _user: AuthUser = Depends(require_analyst),
+) -> dict[str, Any]:
     return verify_audit_chain()
 
 
 @app.get("/api/settings")
-async def get_settings() -> dict[str, Any]:
+async def get_settings(
+    _user: AuthUser = Depends(require_analyst),
+) -> dict[str, Any]:
     conn = get_connection()
     try:
         rows = conn.execute("SELECT key, value_json FROM settings").fetchall()
@@ -523,6 +658,7 @@ async def get_settings() -> dict[str, Any]:
 @app.post("/api/settings/auto-block")
 async def toggle_auto_block(
     body: AutoBlockToggleRequest | None = None,
+    user: AuthUser = Depends(require_analyst),
 ) -> dict[str, Any]:
     current = get_auto_block_enabled()
     if body is not None and body.auto_block_enabled is not None:
@@ -551,7 +687,7 @@ async def toggle_auto_block(
         conn.close()
 
     append_audit(
-        actor="admin",
+        actor=user.actor,
         action="settings_updated",
         payload={"auto_block_enabled": new_value},
     )

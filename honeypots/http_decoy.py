@@ -69,6 +69,26 @@ INSERT INTO invoices VALUES (1002, 'PAT-88419', 18000, 'paid');
 """
 
 
+PASSWORD_KEYS = frozenset({"password", "passwd", "pwd", "secret"})
+
+
+def _redact_credentials(data: dict[str, Any]) -> dict[str, Any]:
+    """Redact raw password-like fields while preserving presence and length."""
+    redacted: dict[str, Any] = {}
+    password_length: int | None = None
+    for key, value in data.items():
+        if key.lower() in PASSWORD_KEYS:
+            val_str = value if isinstance(value, str) else str(value)
+            password_length = len(val_str)
+            redacted[key] = "[REDACTED]"
+        else:
+            redacted[key] = value
+    if password_length is not None:
+        redacted["password_redacted"] = True
+        redacted["password_length"] = password_length
+    return redacted
+
+
 def _extract_credentials(raw_body: bytes, content_type: str) -> dict[str, Any]:
     """Safely extract synthetic credentials or payload fields from a request body."""
     if not raw_body:
@@ -81,14 +101,15 @@ def _extract_credentials(raw_body: bytes, content_type: str) -> dict[str, Any]:
         try:
             parsed = json.loads(text)
             if isinstance(parsed, dict):
-                return parsed
+                return _redact_credentials(parsed)
             return {"json_body": parsed}
         except json.JSONDecodeError:
             return {"raw_body": text}
 
     if "application/x-www-form-urlencoded" in lowered_ct:
         parsed_qs = parse_qs(text, keep_blank_values=True)
-        return {k: v[0] if len(v) == 1 else v for k, v in parsed_qs.items()}
+        extracted = {k: v[0] if len(v) == 1 else v for k, v in parsed_qs.items()}
+        return _redact_credentials(extracted)
 
     return {"raw_body": text}
 
