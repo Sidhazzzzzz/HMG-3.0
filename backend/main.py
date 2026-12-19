@@ -1,0 +1,560 @@
+"""FastAPI backend, REST API, and WebSocket live stream for HMG 3.0."""
+
+from __future__ import annotations
+
+import json
+import logging
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+from backend.containment import get_active_rules, quarantine_ip, release_ip
+from backend.db import (
+    append_audit,
+    canonical_json,
+    get_connection,
+    init_db,
+    verify_audit_chain,
+)
+from backend.engine import (
+    analyze_incident_events,
+    get_auto_block_enabled,
+    process_event,
+)
+from backend.models import HoneypotEventIn, utc_now_iso
+
+logger = logging.getLogger("hmg.api")
+
+
+class ConnectionManager:
+    """Manages active WebSocket clients for live gateway broadcasts."""
+
+    def __init__(self) -> None:
+        self.active_connections: list[WebSocket] = []
+
+    async def connect(self, websocket: WebSocket) -> None:
+        await websocket.accept()
+        self.active_connections.append(websocket)
+
+    def disconnect(self, websocket: WebSocket) -> None:
+        if websocket in self.active_connections:
+            self.active_connections.remove(websocket)
+
+    async def broadcast(self, event_type: str, data: dict[str, Any]) -> None:
+        message = {
+            "type": event_type,
+            "timestamp": utc_now_iso(),
+            "data": data,
+        }
+        stale: list[WebSocket] = []
+        for connection in list(self.active_connections):
+            try:
+                await connection.send_json(message)
+            except Exception:
+                stale.append(connection)
+        for connection in stale:
+            self.disconnect(connection)
+
+
+ws_manager = ConnectionManager()
+
+
+class AutoBlockToggleRequest(BaseModel):
+    """Optional payload for toggling or explicitly setting auto_block_enabled."""
+
+    enabled: bool | None = None
+    auto_block_enabled: bool | None = None
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()
+    yield
+
+
+app = FastAPI(
+    title="HMG 3.0 Gateway API",
+    version="3.0.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def _format_event_row(row: Any) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "timestamp": row["timestamp"],
+        "source_ip": row["source_ip"],
+        "source_port": row["source_port"],
+        "target_ip": row["target_ip"],
+        "target_port": int(row["target_port"]),
+        "protocol": row["protocol"],
+        "honeypot_service": row["honeypot_service"],
+        "event_type": row["event_type"],
+        "severity": row["severity"],
+        "details": json.loads(row["details_json"] or "{}"),
+        "incident_id": row["incident_id"],
+    }
+
+
+def _enrich_incident(conn: Any, inc_row: Any, include_timeline: bool) -> dict[str, Any]:
+    inc_id = int(inc_row["id"])
+    source_ip = inc_row["source_ip"]
+    event_rows = conn.execute(
+        """
+        SELECT * FROM events
+        WHERE incident_id = ?
+        ORDER BY timestamp ASC, id ASC
+        """,
+        (inc_id,),
+    ).fetchall()
+    if not event_rows:
+        event_rows = conn.execute(
+            """
+            SELECT * FROM events
+            WHERE source_ip = ? AND timestamp >= ? AND timestamp <= ?
+            ORDER BY timestamp ASC, id ASC
+            """,
+            (source_ip, inc_row["first_seen"], inc_row["last_seen"]),
+        ).fetchall()
+
+    timeline = [_format_event_row(r) for r in event_rows]
+    analysis = analyze_incident_events(source_ip, timeline, status=inc_row["status"])
+
+    payload = {
+        "id": inc_id,
+        "source_ip": source_ip,
+        "status": inc_row["status"],
+        "severity": inc_row["severity"],
+        "reason": inc_row["reason"] or analysis["owner_summary"],
+        "event_count": int(inc_row["event_count"]),
+        "first_seen": inc_row["first_seen"],
+        "last_seen": inc_row["last_seen"],
+        "decided_by": inc_row["decided_by"],
+        "decided_at": inc_row["decided_at"],
+        "risk_score": analysis["risk_score"],
+        "risk_breakdown": analysis["risk_breakdown"],
+        "mitre_tags": analysis["mitre_tags"],
+        "iocs": analysis["iocs"],
+        "owner_summary": inc_row["reason"] or analysis["owner_summary"],
+    }
+    if include_timeline:
+        payload["timeline"] = timeline
+    return payload
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket) -> None:
+    await ws_manager.connect(websocket)
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        ws_manager.disconnect(websocket)
+
+
+@app.get("/api/health")
+async def health_check() -> dict[str, Any]:
+    audit = verify_audit_chain()
+    return {
+        "status": "ok",
+        "timestamp": utc_now_iso(),
+        "audit_valid": audit["valid"],
+    }
+
+
+@app.post("/api/events", status_code=201)
+async def ingest_event(event: HoneypotEventIn) -> dict[str, Any]:
+    result = process_event(event)
+    await ws_manager.broadcast(
+        "event_received",
+        {
+            "event_id": result["event_id"],
+            "source_ip": event.source_ip,
+            "honeypot_service": event.honeypot_service,
+            "event_type": event.event_type,
+            "risk_score": result["risk_score"],
+        },
+    )
+    if result["incident"] is not None:
+        await ws_manager.broadcast("incident_updated", result["incident"])
+    if result["quarantine"] is not None:
+        await ws_manager.broadcast("quarantine_changed", result["quarantine"])
+    return result
+
+
+@app.get("/api/events")
+async def list_events(
+    source_ip: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=1000),
+) -> list[dict[str, Any]]:
+    conn = get_connection()
+    try:
+        if source_ip:
+            rows = conn.execute(
+                "SELECT * FROM events WHERE source_ip = ? ORDER BY id DESC LIMIT ?",
+                (source_ip, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM events ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [_format_event_row(row) for row in rows]
+    finally:
+        conn.close()
+
+
+@app.get("/api/devices")
+async def list_devices() -> list[dict[str, Any]]:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT d.*, COUNT(e.id) AS event_count
+            FROM devices d
+            LEFT JOIN events e ON e.source_ip = d.ip_address
+            GROUP BY d.id
+            ORDER BY d.last_seen DESC
+            """
+        ).fetchall()
+        devices: list[dict[str, Any]] = []
+        for row in rows:
+            q_row = conn.execute(
+                """
+                SELECT status FROM quarantines
+                WHERE ip_address = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (row["ip_address"],),
+            ).fetchone()
+            devices.append(
+                {
+                    "id": int(row["id"]),
+                    "ip_address": row["ip_address"],
+                    "zone": row["zone"],
+                    "status": row["status"],
+                    "first_seen": row["first_seen"],
+                    "last_seen": row["last_seen"],
+                    "event_count": int(row["event_count"]),
+                    "quarantine_status": q_row["status"] if q_row else None,
+                }
+            )
+        return devices
+    finally:
+        conn.close()
+
+
+@app.get("/api/incidents")
+async def list_incidents() -> list[dict[str, Any]]:
+    conn = get_connection()
+    try:
+        rows = conn.execute("SELECT * FROM incidents ORDER BY id DESC").fetchall()
+        return [_enrich_incident(conn, row, include_timeline=False) for row in rows]
+    finally:
+        conn.close()
+
+
+@app.get("/api/incidents/{incident_id}")
+async def get_incident(incident_id: int) -> dict[str, Any]:
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT * FROM incidents WHERE id = ?", (incident_id,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Incident not found")
+        return _enrich_incident(conn, row, include_timeline=True)
+    finally:
+        conn.close()
+
+
+@app.post("/api/quarantine/{ip}")
+async def manual_quarantine(ip: str) -> dict[str, Any]:
+    reason = f"Manual quarantine enforced for {ip} by operator."
+    try:
+        q_result = quarantine_ip(ip, reason=reason)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    now_iso = utc_now_iso()
+    conn = get_connection()
+    updated_incident: dict[str, Any] | None = None
+    try:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO devices (ip_address, zone, status, first_seen, last_seen)
+                VALUES (?, 'lan', 'quarantined', ?, ?)
+                ON CONFLICT(ip_address) DO UPDATE SET
+                    status = 'quarantined',
+                    last_seen = excluded.last_seen
+                """,
+                (ip, now_iso, now_iso),
+            )
+            inc_row = conn.execute(
+                """
+                SELECT * FROM incidents
+                WHERE source_ip = ? AND status IN ('pending_approval', 'auto_quarantined', 'quarantined')
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (ip,),
+            ).fetchone()
+            if inc_row is not None:
+                incident_id = int(inc_row["id"])
+                conn.execute(
+                    """
+                    UPDATE incidents
+                    SET status = 'quarantined', decided_by = 'admin', decided_at = ?
+                    WHERE id = ?
+                    """,
+                    (now_iso, incident_id),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO incidents (
+                        source_ip, status, severity, reason, event_count,
+                        first_seen, last_seen, decided_by, decided_at
+                    )
+                    VALUES (?, 'quarantined', 'high', ?, 0, ?, ?, 'admin', ?)
+                    """,
+                    (ip, reason, now_iso, now_iso, now_iso),
+                )
+                incident_id = int(cur.lastrowid)
+
+            if q_result["action"] == "quarantined":
+                handle_str = (
+                    str(q_result["handle"])
+                    if q_result.get("handle") is not None
+                    else None
+                )
+                conn.execute(
+                    """
+                    INSERT INTO quarantines (
+                        incident_id, ip_address, status, rule_handle,
+                        reason, created_at, created_by
+                    )
+                    VALUES (?, ?, 'quarantined', ?, ?, ?, 'admin')
+                    """,
+                    (incident_id, ip, handle_str, reason, now_iso),
+                )
+
+            refreshed = conn.execute(
+                "SELECT * FROM incidents WHERE id = ?", (incident_id,)
+            ).fetchone()
+            updated_incident = _enrich_incident(conn, refreshed, include_timeline=False)
+    finally:
+        conn.close()
+
+    append_audit(
+        actor="admin",
+        action="manual_quarantined",
+        payload={"ip": ip, "incident_id": updated_incident["id"], "handle": q_result.get("handle")},
+    )
+    await ws_manager.broadcast("quarantine_changed", q_result)
+    await ws_manager.broadcast("incident_updated", updated_incident)
+    return {"quarantine": q_result, "incident": updated_incident}
+
+
+@app.post("/api/release/{ip}")
+async def manual_release(ip: str) -> dict[str, Any]:
+    try:
+        release_result = release_ip(ip)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    now_iso = utc_now_iso()
+    conn = get_connection()
+    updated_incidents: list[dict[str, Any]] = []
+    try:
+        with conn:
+            conn.execute(
+                "UPDATE devices SET status = 'active' WHERE ip_address = ?",
+                (ip,),
+            )
+            conn.execute(
+                """
+                UPDATE quarantines
+                SET status = 'released', released_at = ?, released_by = 'admin'
+                WHERE ip_address = ? AND status IN ('auto_quarantined', 'quarantined')
+                """,
+                (now_iso, ip),
+            )
+            target_rows = conn.execute(
+                """
+                SELECT id FROM incidents
+                WHERE source_ip = ?
+                  AND status IN ('auto_quarantined', 'quarantined', 'pending_approval')
+                """,
+                (ip,),
+            ).fetchall()
+            for r in target_rows:
+                inc_id = int(r["id"])
+                conn.execute(
+                    """
+                    UPDATE incidents
+                    SET status = 'released', decided_by = 'admin', decided_at = ?
+                    WHERE id = ?
+                    """,
+                    (now_iso, inc_id),
+                )
+                refreshed = conn.execute(
+                    "SELECT * FROM incidents WHERE id = ?", (inc_id,)
+                ).fetchone()
+                updated_incidents.append(
+                    _enrich_incident(conn, refreshed, include_timeline=False)
+                )
+    finally:
+        conn.close()
+
+    append_audit(
+        actor="admin",
+        action="quarantine_released",
+        payload={
+            "ip": ip,
+            "removed_handles": release_result.get("removed_handles", []),
+            "incident_ids": [inc["id"] for inc in updated_incidents],
+        },
+    )
+    await ws_manager.broadcast("quarantine_changed", release_result)
+    for inc in updated_incidents:
+        await ws_manager.broadcast("incident_updated", inc)
+    return {"release": release_result, "incidents": updated_incidents}
+
+
+@app.post("/api/incidents/{incident_id}/dismiss")
+async def dismiss_incident(incident_id: int) -> dict[str, Any]:
+    now_iso = utc_now_iso()
+    conn = get_connection()
+    try:
+        with conn:
+            row = conn.execute(
+                "SELECT * FROM incidents WHERE id = ?", (incident_id,)
+            ).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="Incident not found")
+            conn.execute(
+                """
+                UPDATE incidents
+                SET status = 'dismissed', decided_by = 'admin', decided_at = ?
+                WHERE id = ?
+                """,
+                (now_iso, incident_id),
+            )
+            refreshed = conn.execute(
+                "SELECT * FROM incidents WHERE id = ?", (incident_id,)
+            ).fetchone()
+            updated = _enrich_incident(conn, refreshed, include_timeline=False)
+    finally:
+        conn.close()
+
+    append_audit(
+        actor="admin",
+        action="incident_dismissed",
+        payload={"incident_id": incident_id, "source_ip": updated["source_ip"]},
+    )
+    await ws_manager.broadcast("incident_updated", updated)
+    return updated
+
+
+@app.get("/api/firewall/rules")
+async def list_firewall_rules() -> dict[str, Any]:
+    rules = get_active_rules()
+    return {"rules": rules, "count": len(rules)}
+
+
+@app.get("/api/audit")
+async def list_audit_records(
+    limit: int = Query(default=200, ge=1, le=1000),
+) -> list[dict[str, Any]]:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [
+            {
+                "id": int(row["id"]),
+                "timestamp": row["timestamp"],
+                "actor": row["actor"],
+                "action": row["action"],
+                "payload_json": row["payload_json"],
+                "prev_hash": row["prev_hash"],
+                "curr_hash": row["curr_hash"],
+            }
+            for row in rows
+        ]
+    finally:
+        conn.close()
+
+
+@app.get("/api/audit/verify")
+async def verify_audit() -> dict[str, Any]:
+    return verify_audit_chain()
+
+
+@app.get("/api/settings")
+async def get_settings() -> dict[str, Any]:
+    conn = get_connection()
+    try:
+        rows = conn.execute("SELECT key, value_json FROM settings").fetchall()
+        result: dict[str, Any] = {
+            row["key"]: json.loads(row["value_json"]) for row in rows
+        }
+        result.setdefault("auto_block_enabled", get_auto_block_enabled())
+        return result
+    finally:
+        conn.close()
+
+
+@app.post("/api/settings/auto-block")
+async def toggle_auto_block(
+    body: AutoBlockToggleRequest | None = None,
+) -> dict[str, Any]:
+    current = get_auto_block_enabled()
+    if body is not None and body.auto_block_enabled is not None:
+        new_value = body.auto_block_enabled
+    elif body is not None and body.enabled is not None:
+        new_value = body.enabled
+    else:
+        new_value = not current
+
+    now_iso = utc_now_iso()
+    conn = get_connection()
+    try:
+        with conn:
+            for key in ("auto_block_enabled", "auto_quarantine"):
+                conn.execute(
+                    """
+                    INSERT INTO settings (key, value_json, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (key, canonical_json(new_value), now_iso),
+                )
+    finally:
+        conn.close()
+
+    append_audit(
+        actor="admin",
+        action="settings_updated",
+        payload={"auto_block_enabled": new_value},
+    )
+    payload = {"auto_block_enabled": new_value}
+    await ws_manager.broadcast("settings_updated", payload)
+    return payload

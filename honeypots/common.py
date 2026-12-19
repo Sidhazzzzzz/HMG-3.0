@@ -1,0 +1,73 @@
+"""Shared configuration and async telemetry emitter for HMG 3.0 honeypots."""
+
+from __future__ import annotations
+
+import logging
+import os
+
+import httpx
+
+from backend.models import HoneypotEventIn
+
+logger = logging.getLogger("hmg.honeypots")
+
+DEFAULT_BIND_HOST = "10.10.10.1"
+DEFAULT_BACKEND_URL = "http://127.0.0.1:8000/api/events"
+DEFAULT_POST_TIMEOUT = 2.0
+
+
+def get_bind_host(env_var: str, default: str = DEFAULT_BIND_HOST) -> str:
+    """Resolve bind IP from service-specific env var, HMG_BIND_HOST, or default."""
+    return os.environ.get(env_var) or os.environ.get("HMG_BIND_HOST") or default
+
+
+def get_bind_port(env_var: str, default: int) -> int:
+    """Resolve listen port from environment variable or default."""
+    raw = os.environ.get(env_var)
+    if raw is None or raw == "":
+        return default
+    return int(raw)
+
+
+def get_backend_url() -> str:
+    """Resolve the backend event ingestion endpoint."""
+    return os.environ.get("HMG_BACKEND_URL", DEFAULT_BACKEND_URL)
+
+
+async def emit_event(
+    event: HoneypotEventIn,
+    backend_url: str | None = None,
+    timeout: float = DEFAULT_POST_TIMEOUT,
+) -> bool:
+    """POST a HoneypotEventIn payload to the backend without crashing on failure."""
+    url = backend_url or get_backend_url()
+    payload = event.model_dump(mode="json")
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.post(url, json=payload)
+            if response.status_code >= 400:
+                logger.warning(
+                    "Backend rejected honeypot event (%s -> %s): HTTP %s",
+                    event.honeypot_service,
+                    url,
+                    response.status_code,
+                )
+                return False
+            return True
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "Backend unreachable at %s while emitting %s event: %s",
+            url,
+            event.honeypot_service,
+            exc,
+        )
+        return False
+    except Exception as exc:  # pragma: no cover - defensive guard
+        logger.warning(
+            "Unexpected error emitting %s event to %s: %s",
+            event.honeypot_service,
+            url,
+            exc,
+        )
+        return False
