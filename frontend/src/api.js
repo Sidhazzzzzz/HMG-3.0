@@ -1,14 +1,83 @@
-export const API_BASE = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000'
-export const WS_URL = import.meta.env.VITE_WS_URL || 'ws://127.0.0.1:8000/ws'
+export const API_BASE = import.meta.env.VITE_API_URL || ''
+export const WS_URL =
+  import.meta.env.VITE_WS_URL ||
+  `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws`
+
+const BACKEND_UNREACHABLE_MSG =
+  'Cannot reach HMG backend (port 8000). Start uvicorn and retry.'
+
+function normalizeNetworkError(err) {
+  if (
+    err instanceof TypeError &&
+    /failed to fetch|networkerror|load failed/i.test(err.message || '')
+  ) {
+    return new Error(BACKEND_UNREACHABLE_MSG)
+  }
+  return err
+}
+
+const SESSION_KEY = 'hmg_auth_session'
+let unauthorizedHandler = null
+
+export function setUnauthorizedHandler(handler) {
+  unauthorizedHandler = handler
+}
+
+export function getStoredSession() {
+  try {
+    const raw = sessionStorage.getItem(SESSION_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (!parsed || !parsed.token || !parsed.role || !parsed.actor) {
+      return null
+    }
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+export function setStoredSession(session) {
+  sessionStorage.setItem(SESSION_KEY, JSON.stringify(session))
+}
+
+export function clearStoredSession() {
+  sessionStorage.removeItem(SESSION_KEY)
+}
+
+function getAuthHeader() {
+  const session = getStoredSession()
+  if (!session?.token) return {}
+  return { Authorization: `Bearer ${session.token}` }
+}
+
+function handleUnauthorized() {
+  clearStoredSession()
+  if (typeof unauthorizedHandler === 'function') {
+    unauthorizedHandler()
+  }
+}
 
 async function request(path, options = {}) {
-  const response = await fetch(`${API_BASE}${path}`, {
-    headers: {
-      'Content-Type': 'application/json',
-      ...(options.headers || {}),
-    },
-    ...options,
-  })
+  const { skipAuth = false, headers = {}, ...rest } = options
+  let response
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      headers: {
+        'Content-Type': 'application/json',
+        ...(skipAuth ? {} : getAuthHeader()),
+        ...headers,
+      },
+      ...rest,
+    })
+  } catch (err) {
+    throw normalizeNetworkError(err)
+  }
+
+  if (response.status === 401 && !skipAuth) {
+    handleUnauthorized()
+    throw new Error('Session expired. Please sign in again.')
+  }
 
   if (!response.ok) {
     let message = `HTTP ${response.status}`
@@ -18,7 +87,7 @@ async function request(path, options = {}) {
         message = payload.detail
       }
     } catch {
-      // Ignore JSON parse error on non-JSON failure responses.
+      // Ignore JSON parse errors on non-JSON failure responses.
     }
     throw new Error(message)
   }
@@ -27,7 +96,27 @@ async function request(path, options = {}) {
 }
 
 export function fetchHealth() {
-  return request('/api/health')
+  return request('/api/health', { skipAuth: true })
+}
+
+export function loginWithPin(pin) {
+  return request('/api/auth/login', {
+    method: 'POST',
+    skipAuth: true,
+    body: JSON.stringify({ pin }),
+  })
+}
+
+export function loginWithCredentials(username, password) {
+  return request('/api/auth/login', {
+    method: 'POST',
+    skipAuth: true,
+    body: JSON.stringify({ username, password }),
+  })
+}
+
+export function fetchMe() {
+  return request('/api/auth/me')
 }
 
 export function fetchEvents(sourceIp = null, limit = 100) {
@@ -42,8 +131,9 @@ export function fetchDevices() {
   return request('/api/devices')
 }
 
-export function fetchIncidents() {
-  return request('/api/incidents')
+export function fetchIncidents(view = null) {
+  const qs = view ? `?view=${encodeURIComponent(view)}` : ''
+  return request(`/api/incidents${qs}`)
 }
 
 export function fetchIncidentDetail(incidentId) {
@@ -91,7 +181,68 @@ export function setAutoBlock(enabled) {
   })
 }
 
-export function connectGatewayWebSocket({ onMessage, onStatusChange }) {
+export async function downloadIncidentExport(incidentId, format) {
+  let response
+  try {
+    response = await fetch(
+      `${API_BASE}/api/incidents/${incidentId}/export?format=${encodeURIComponent(format)}`,
+      {
+        headers: {
+          ...getAuthHeader(),
+        },
+      },
+    )
+  } catch (err) {
+    throw normalizeNetworkError(err)
+  }
+
+  if (response.status === 401) {
+    handleUnauthorized()
+    throw new Error('Session expired. Please sign in again.')
+  }
+
+  if (!response.ok) {
+    let message = `Export failed (HTTP ${response.status})`
+    try {
+      const payload = await response.json()
+      if (payload && typeof payload.detail === 'string') {
+        message = payload.detail
+      }
+    } catch {
+      // Ignore JSON parse error.
+    }
+    throw new Error(message)
+  }
+
+  const disposition = response.headers.get('content-disposition') || ''
+  const match = disposition.match(/filename="([^"]+)"/)
+  const extMap = {
+    stix: '.stix.json',
+    blocklist: '.txt',
+    brief: '.html',
+  }
+  const filename = match
+    ? match[1]
+    : `hmg-incident-${incidentId}${extMap[format] || '.dat'}`
+
+  const blob = await response.blob()
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  URL.revokeObjectURL(url)
+  return filename
+}
+
+export function connectGatewayWebSocket({
+  token,
+  onMessage,
+  onStatusChange,
+  onAuthFailed,
+}) {
   let ws = null
   let closed = false
   let retryAttempt = 0
@@ -110,11 +261,12 @@ export function connectGatewayWebSocket({ onMessage, onStatusChange }) {
   }
 
   function open() {
-    if (closed) return
+    if (closed || !token) return
     onStatusChange?.('reconnecting')
 
+    const url = `${WS_URL}?token=${encodeURIComponent(token)}`
     try {
-      ws = new WebSocket(WS_URL)
+      ws = new WebSocket(url)
     } catch {
       scheduleReconnect()
       return
@@ -140,15 +292,19 @@ export function connectGatewayWebSocket({ onMessage, onStatusChange }) {
     }
 
     ws.onerror = () => {
-      // Let onclose handle reconnection.
+      // Let onclose handle reconnection / auth failure.
     }
 
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       cleanupTimers()
-      if (!closed) {
-        onStatusChange?.('reconnecting')
-        scheduleReconnect()
+      if (closed) return
+      if (event.code === 1008) {
+        closed = true
+        onAuthFailed?.()
+        return
       }
+      onStatusChange?.('reconnecting')
+      scheduleReconnect()
     }
   }
 
@@ -188,7 +344,7 @@ export const STATUS_META = {
       'text-[#ef4444] bg-[rgba(239,68,68,0.10)] border border-[rgba(239,68,68,0.28)]',
   },
   pending_approval: {
-    ownerLabel: 'Needs Your Approval',
+    ownerLabel: 'Needs Approval',
     socLabel: 'PENDING_APPROVAL',
     tone: 'warn',
     dotClass: 'bg-[#f59e0b]',
@@ -196,7 +352,7 @@ export const STATUS_META = {
       'text-[#f59e0b] bg-[rgba(245,158,11,0.10)] border border-[rgba(245,158,11,0.28)]',
   },
   released: {
-    ownerLabel: 'Released',
+    ownerLabel: 'Unblocked',
     socLabel: 'RELEASED',
     tone: 'safe',
     dotClass: 'bg-[#22c55e]',
@@ -219,6 +375,32 @@ export function getStatusMeta(status) {
       socLabel: String(status || 'UNKNOWN').toUpperCase(),
       tone: 'muted',
       dotClass: 'bg-[#565e70]',
+      pillClass: 'text-[#8b93a7] bg-[#171a21] border border-[#222631]',
+    }
+  )
+}
+
+export const TIER_META = {
+  high: {
+    label: 'HIGH',
+    pillClass:
+      'text-[#ef4444] bg-[rgba(239,68,68,0.10)] border border-[rgba(239,68,68,0.28)]',
+  },
+  medium: {
+    label: 'MEDIUM',
+    pillClass:
+      'text-[#f59e0b] bg-[rgba(245,158,11,0.10)] border border-[rgba(245,158,11,0.28)]',
+  },
+  noise: {
+    label: 'NOISE',
+    pillClass: 'text-[#8b93a7] bg-[#171a21] border border-[#222631]',
+  },
+}
+
+export function getRiskTierMeta(tier) {
+  return (
+    TIER_META[tier] || {
+      label: String(tier || 'LOW').toUpperCase(),
       pillClass: 'text-[#8b93a7] bg-[#171a21] border border-[#222631]',
     }
   )
@@ -249,6 +431,9 @@ export function deriveProtocolTags(incident) {
     (iocs.shares && iocs.shares.length > 0)
   ) {
     tags.push('SMB')
+  }
+  if (ruleIds.has('redis_probe')) {
+    tags.push('REDIS')
   }
 
   return tags

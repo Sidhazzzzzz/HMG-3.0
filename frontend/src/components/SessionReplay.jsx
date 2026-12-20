@@ -25,7 +25,12 @@ function renderEventBody(ev) {
           username=<span className="text-[#edf0f5]">{details.username ?? '—'}</span>
         </span>
         <span>
-          password=<span className="text-[#f59e0b]">{details.password ?? '—'}</span>
+          password=
+          <span className="text-[#f59e0b]">
+            {details.password_redacted
+              ? `[REDACTED len=${details.password_length ?? '?'}]`
+              : details.password ?? '—'}
+          </span>
         </span>
         {details.session_id && <span>session={details.session_id}</span>}
       </div>
@@ -79,6 +84,29 @@ function renderEventBody(ev) {
           <div className="text-[11px] text-[#8b93a7] break-all">
             strings: {strings.slice(0, 6).join(' | ')}
           </div>
+        )}
+      </div>
+    )
+  }
+
+  if (ev.honeypot_service === 'redis_decoy' || ev.event_type === 'redis_probe') {
+    return (
+      <div className="mt-2 bg-[#090a0d] border border-[#222631] rounded px-3 py-2 font-mono-tech text-xs flex flex-wrap gap-x-4 gap-y-1">
+        <span className="text-[#edf0f5]">
+          cmd=<span className="font-semibold">{details.command || '—'}</span>
+        </span>
+        {details.username && (
+          <span className="text-[#8b93a7]">
+            user=<span className="text-[#edf0f5]">{details.username}</span>
+          </span>
+        )}
+        {details.password_redacted && (
+          <span className="text-[#f59e0b]">
+            password=[REDACTED len={details.password_length ?? '?'}]
+          </span>
+        )}
+        {details.pattern && (
+          <span className="text-[#8b93a7]">pattern={details.pattern}</span>
         )}
       </div>
     )

@@ -1,33 +1,52 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { AnimatePresence, MotionConfig, motion } from 'motion/react'
 import {
+  clearStoredSession,
   connectGatewayWebSocket,
   dismissIncident,
+  downloadIncidentExport,
   fetchAuditLog,
   fetchDevices,
   fetchFirewallRules,
   fetchIncidentDetail,
   fetchIncidents,
+  fetchMe,
   fetchSettings,
+  getStoredSession,
   quarantineIp,
   releaseIp,
   setAutoBlock,
+  setStoredSession,
+  setUnauthorizedHandler,
   verifyAuditChain,
 } from './api'
 import DetectiveView from './components/DetectiveView'
+import LoginScreen from './components/LoginScreen'
 import OwnerView from './components/OwnerView'
 import TopBar from './components/TopBar'
 
+const EMPTY_FIREWALL = {
+  table: 'inet hmg_guard',
+  set: 'quarantined_ips',
+  raw: '',
+  elements: [],
+  rules: [],
+  count: 0,
+}
+
 export default function App() {
+  const [session, setSession] = useState(() => getStoredSession())
   const [activeView, setActiveView] = useState('owner')
   const [wsStatus, setWsStatus] = useState('reconnecting')
 
-  const [incidents, setIncidents] = useState([])
+  const [ownerIncidents, setOwnerIncidents] = useState([])
+  const [allIncidents, setAllIncidents] = useState([])
   const [devices, setDevices] = useState([])
   const [selectedIncidentId, setSelectedIncidentId] = useState(null)
   const [selectedIncidentDetail, setSelectedIncidentDetail] = useState(null)
   const [detailLoading, setDetailLoading] = useState(false)
 
-  const [firewallRules, setFirewallRules] = useState([])
+  const [firewallState, setFirewallState] = useState(EMPTY_FIREWALL)
   const [firewallLoading, setFirewallLoading] = useState(false)
 
   const [auditEntries, setAuditEntries] = useState([])
@@ -35,6 +54,10 @@ export default function App() {
   const [verifyingAudit, setVerifyingAudit] = useState(false)
 
   const [autoBlockEnabled, setAutoBlockEnabled] = useState(true)
+  const [alertsConfigured, setAlertsConfigured] = useState({
+    webhook: false,
+    telegram: false,
+  })
   const [togglingAutoBlock, setTogglingAutoBlock] = useState(false)
   const [busyAction, setBusyAction] = useState(null)
   const [errorBanner, setErrorBanner] = useState(null)
@@ -44,58 +67,120 @@ export default function App() {
     selectedIncidentIdRef.current = selectedIncidentId
   }, [selectedIncidentId])
 
-  const loadSnapshot = useCallback(async () => {
-    const [incList, devList, settings, fw, audit, verify] = await Promise.all([
-      fetchIncidents(),
+  const clearStateAndSignOut = useCallback(() => {
+    clearStoredSession()
+    setSession(null)
+    setActiveView('owner')
+    setWsStatus('reconnecting')
+    setOwnerIncidents([])
+    setAllIncidents([])
+    setDevices([])
+    setSelectedIncidentId(null)
+    setSelectedIncidentDetail(null)
+    setFirewallState(EMPTY_FIREWALL)
+    setAuditEntries([])
+    setAuditVerifyResult(null)
+    setErrorBanner(null)
+  }, [])
+
+  useEffect(() => {
+    setUnauthorizedHandler(clearStateAndSignOut)
+    return () => setUnauthorizedHandler(null)
+  }, [clearStateAndSignOut])
+
+  const loadSnapshot = useCallback(async (role) => {
+    const [ownerList, devList] = await Promise.all([
+      fetchIncidents('owner'),
       fetchDevices(),
+    ])
+
+    if (role !== 'analyst') {
+      return {
+        role,
+        ownerList,
+        fullList: ownerList,
+        devList,
+        settings: null,
+        fw: null,
+        audit: null,
+        verify: null,
+        nextId: null,
+        detail: null,
+      }
+    }
+
+    const [fullList, settings, fw, audit, verify] = await Promise.all([
+      fetchIncidents(),
       fetchSettings(),
       fetchFirewallRules(),
       fetchAuditLog(),
       verifyAuditChain(),
     ])
+
     const currentId = selectedIncidentIdRef.current
     const nextId =
-      currentId && incList.some((inc) => inc.id === currentId)
+      currentId && fullList.some((inc) => inc.id === currentId)
         ? currentId
-        : incList[0]?.id ?? null
+        : fullList[0]?.id ?? null
     const detail = nextId ? await fetchIncidentDetail(nextId) : null
-    return { incList, devList, settings, fw, audit, verify, nextId, detail }
+
+    return {
+      role,
+      ownerList,
+      fullList,
+      devList,
+      settings,
+      fw,
+      audit,
+      verify,
+      nextId,
+      detail,
+    }
   }, [])
 
   const applySnapshot = useCallback((snap) => {
-    setIncidents(snap.incList)
+    setOwnerIncidents(snap.ownerList)
+    setAllIncidents(snap.fullList)
     setDevices(snap.devList)
-    setAutoBlockEnabled(Boolean(snap.settings.auto_block_enabled))
-    setFirewallRules(snap.fw.rules || [])
-    setAuditEntries(snap.audit)
-    setAuditVerifyResult(snap.verify)
-    setSelectedIncidentId(snap.nextId)
-    setSelectedIncidentDetail(snap.detail)
+    if (snap.role === 'analyst') {
+      setAutoBlockEnabled(Boolean(snap.settings?.auto_block_enabled))
+      setAlertsConfigured(
+        snap.settings?.alerts_configured || { webhook: false, telegram: false },
+      )
+      setFirewallState(snap.fw || EMPTY_FIREWALL)
+      setAuditEntries(snap.audit || [])
+      setAuditVerifyResult(snap.verify || null)
+      setSelectedIncidentId(snap.nextId)
+      setSelectedIncidentDetail(snap.detail)
+    }
     setErrorBanner(null)
   }, [])
 
   const refreshAll = useCallback(async () => {
+    if (!session?.role) return
     try {
-      const snap = await loadSnapshot()
+      const snap = await loadSnapshot(session.role)
       applySnapshot(snap)
     } catch (err) {
       setErrorBanner(`Backend connection error: ${err.message}`)
     }
-  }, [loadSnapshot, applySnapshot])
+  }, [session, loadSnapshot, applySnapshot])
 
   const refreshFirewall = useCallback(async () => {
+    if (session?.role !== 'analyst') return
     setFirewallLoading(true)
     try {
       const res = await fetchFirewallRules()
-      setFirewallRules(res.rules || [])
+      setFirewallState(res)
     } catch (err) {
       setErrorBanner(err.message)
     } finally {
       setFirewallLoading(false)
     }
-  }, [])
+  }, [session?.role])
 
   const refreshAudit = useCallback(async () => {
+    if (session?.role !== 'analyst') return
     try {
       const [entries, verify] = await Promise.all([
         fetchAuditLog(),
@@ -106,24 +191,30 @@ export default function App() {
     } catch (err) {
       setErrorBanner(err.message)
     }
-  }, [])
+  }, [session?.role])
 
+  // Validate stored session and load initial snapshot
   useEffect(() => {
+    if (!session?.token || !session?.role) return
     let cancelled = false
-    loadSnapshot()
+    fetchMe()
+      .then(() => loadSnapshot(session.role))
       .then((snap) => {
         if (!cancelled) applySnapshot(snap)
       })
       .catch((err) => {
-        if (!cancelled) setErrorBanner(`Backend connection error: ${err.message}`)
+        if (!cancelled) {
+          setErrorBanner(`Backend connection error: ${err.message}`)
+        }
       })
     return () => {
       cancelled = true
     }
-  }, [loadSnapshot, applySnapshot])
+  }, [session?.token, session?.role, loadSnapshot, applySnapshot])
 
+  // Load incident detail when analyst switches selection
   useEffect(() => {
-    if (!selectedIncidentId) return
+    if (session?.role !== 'analyst' || !selectedIncidentId) return
     let cancelled = false
     fetchIncidentDetail(selectedIncidentId)
       .then((detail) => {
@@ -141,16 +232,22 @@ export default function App() {
     return () => {
       cancelled = true
     }
-  }, [selectedIncidentId])
+  }, [session?.role, selectedIncidentId])
 
+  // Authenticated WebSocket stream
   useEffect(() => {
+    if (!session?.token) return undefined
     const disconnect = connectGatewayWebSocket({
+      token: session.token,
       onStatusChange: setWsStatus,
+      onAuthFailed: clearStateAndSignOut,
       onMessage: (msg) => {
         if (!msg || !msg.type) return
         if (msg.type === 'settings_updated' && msg.data) {
-          setAutoBlockEnabled(Boolean(msg.data.auto_block_enabled))
-          refreshAudit()
+          if (session.role === 'analyst') {
+            setAutoBlockEnabled(Boolean(msg.data.auto_block_enabled))
+            refreshAudit()
+          }
           return
         }
         if (
@@ -163,7 +260,14 @@ export default function App() {
       },
     })
     return disconnect
-  }, [refreshAll, refreshAudit])
+  }, [session?.token, session?.role, clearStateAndSignOut, refreshAll, refreshAudit])
+
+  function handleAuthenticated(nextSession) {
+    setStoredSession(nextSession)
+    setSession(nextSession)
+    setActiveView(nextSession.role === 'analyst' ? 'detective' : 'owner')
+    setErrorBanner(null)
+  }
 
   function handleSelectIncident(incidentId) {
     if (incidentId !== selectedIncidentId) {
@@ -224,6 +328,21 @@ export default function App() {
     }
   }
 
+  async function handleExportIncident(incidentId, format) {
+    setBusyAction(`export:${incidentId}:${format}`)
+    try {
+      await downloadIncidentExport(incidentId, format)
+      if (session?.role === 'analyst') {
+        await refreshAudit()
+      }
+      setErrorBanner(null)
+    } catch (err) {
+      setErrorBanner(err.message)
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
   async function handleVerifyAudit() {
     setVerifyingAudit(true)
     try {
@@ -237,66 +356,96 @@ export default function App() {
   }
 
   function handleInspectIncident(incidentId) {
+    if (session?.role !== 'analyst') return
     handleSelectIncident(incidentId)
     setActiveView('detective')
   }
 
+  if (!session) {
+    return (
+      <MotionConfig reducedMotion="user">
+        <LoginScreen onAuthenticated={handleAuthenticated} />
+      </MotionConfig>
+    )
+  }
+
+  const effectiveView = session.role === 'analyst' ? activeView : 'owner'
+
   return (
-    <div className="min-h-screen h-screen bg-[#090a0d] text-[#edf0f5] flex flex-col font-sans-ui">
-      <TopBar
-        activeView={activeView}
-        onViewChange={setActiveView}
-        wsStatus={wsStatus}
-        autoBlockEnabled={autoBlockEnabled}
-        togglingAutoBlock={togglingAutoBlock}
-        onToggleAutoBlock={handleToggleAutoBlock}
-      />
+    <MotionConfig reducedMotion="user">
+      <div className="min-h-screen h-screen bg-[#090a0d] text-[#edf0f5] flex flex-col font-sans-ui">
+        <TopBar
+          session={session}
+          activeView={effectiveView}
+          onViewChange={setActiveView}
+          wsStatus={wsStatus}
+          onSignOut={clearStateAndSignOut}
+        />
 
-      {errorBanner && (
-        <div className="bg-[rgba(239,68,68,0.10)] border-b border-[rgba(239,68,68,0.28)] px-4 sm:px-6 py-2 flex items-center justify-between gap-3 text-xs text-[#ef4444]">
-          <span className="font-mono-tech">{errorBanner}</span>
-          <button
-            type="button"
-            onClick={() => setErrorBanner(null)}
-            className="text-[#edf0f5] hover:underline"
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
+        <AnimatePresence initial={false}>
+          {errorBanner && (
+            <motion.div
+              key="error-banner"
+              initial={{ opacity: 0, y: -6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.18, ease: 'easeOut' }}
+              role="alert"
+              className="bg-[rgba(239,68,68,0.10)] border-b border-[rgba(239,68,68,0.28)] px-4 sm:px-6 py-2 flex items-center justify-between gap-3 text-xs text-[#ef4444]"
+            >
+              <span className="font-mono-tech">{errorBanner}</span>
+              <button
+                type="button"
+                onClick={() => setErrorBanner(null)}
+                className="text-[#edf0f5] hover:underline"
+              >
+                Dismiss
+              </button>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
-      {activeView === 'owner' ? (
+      {effectiveView === 'owner' ? (
         <OwnerView
-          incidents={incidents}
+          incidents={ownerIncidents}
           devices={devices}
-          autoBlockEnabled={autoBlockEnabled}
+          wsStatus={wsStatus}
+          isAnalyst={session.role === 'analyst'}
           busyAction={busyAction}
           onBlockDevice={handleBlockDevice}
           onReleaseDevice={handleReleaseDevice}
           onDismissIncident={handleDismissIncident}
+          onDownloadBrief={(id) => handleExportIncident(id, 'brief')}
           onInspectIncident={handleInspectIncident}
+          onSignOut={clearStateAndSignOut}
         />
       ) : (
         <DetectiveView
-          incidents={incidents}
+          incidents={allIncidents}
           devices={devices}
           selectedIncidentId={selectedIncidentId}
           selectedIncidentDetail={selectedIncidentDetail}
           detailLoading={detailLoading}
-          firewallRules={firewallRules}
+          firewallState={firewallState}
           firewallLoading={firewallLoading}
           auditEntries={auditEntries}
           auditVerifyResult={auditVerifyResult}
           verifyingAudit={verifyingAudit}
+          autoBlockEnabled={autoBlockEnabled}
+          togglingAutoBlock={togglingAutoBlock}
+          alertsConfigured={alertsConfigured}
           busyAction={busyAction}
           onSelectIncident={handleSelectIncident}
+          onToggleAutoBlock={handleToggleAutoBlock}
           onBlockDevice={handleBlockDevice}
           onReleaseDevice={handleReleaseDevice}
           onDismissIncident={handleDismissIncident}
+          onExportIncident={handleExportIncident}
           onRefreshFirewall={refreshFirewall}
           onVerifyAudit={handleVerifyAudit}
         />
       )}
-    </div>
+      </div>
+    </MotionConfig>
   )
 }
