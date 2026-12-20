@@ -12,6 +12,7 @@ from fastapi import (
     FastAPI,
     HTTPException,
     Query,
+    Response,
     WebSocket,
     WebSocketDisconnect,
     status,
@@ -19,6 +20,7 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+from backend.alerts import get_alerts_configured, schedule_incident_alert
 from backend.auth import (
     AuthUser,
     authenticate_credentials,
@@ -52,6 +54,11 @@ from backend.engine import (
     analyze_incident_events,
     get_auto_block_enabled,
     process_event,
+)
+from backend.exports import (
+    build_blocklist,
+    build_owner_brief_html,
+    build_stix_bundle,
 )
 from backend.models import HoneypotEventIn, utc_now_iso
 
@@ -271,6 +278,7 @@ async def ingest_event(
     )
     if result["incident"] is not None:
         await ws_manager.broadcast("incident_updated", result["incident"])
+        schedule_incident_alert(result["incident"])
     if result["quarantine"] is not None:
         await ws_manager.broadcast("quarantine_changed", result["quarantine"])
     return result
@@ -375,6 +383,70 @@ async def get_incident(
         return _enrich_incident(conn, row, include_timeline=True)
     finally:
         conn.close()
+
+
+@app.get("/api/incidents/{incident_id}/export")
+async def export_incident(
+    incident_id: int,
+    format: str = Query(..., alias="format"),
+    user: AuthUser = Depends(require_owner),
+) -> Response:
+    fmt = format.strip().lower()
+    if fmt not in ("stix", "blocklist", "brief"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported export format; expected one of: stix, blocklist, brief",
+        )
+
+    if fmt in ("stix", "blocklist") and user.role != "analyst":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Analyst role required for threat-intel exports",
+        )
+
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT * FROM incidents WHERE id = ?", (incident_id,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Incident not found")
+        enriched = _enrich_incident(conn, row, include_timeline=True)
+    finally:
+        conn.close()
+
+    append_audit(
+        actor=user.actor,
+        action="incident_exported",
+        payload={"incident_id": incident_id, "format": fmt},
+    )
+
+    if fmt == "stix":
+        content = json.dumps(build_stix_bundle(enriched), indent=2)
+        return Response(
+            content=content,
+            media_type="application/stix+json;version=2.1",
+            headers={
+                "Content-Disposition": f'attachment; filename="hmg-incident-{incident_id}.stix.json"'
+            },
+        )
+    if fmt == "blocklist":
+        content = build_blocklist(enriched)
+        return Response(
+            content=content,
+            media_type="text/plain; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="hmg-incident-{incident_id}.txt"'
+            },
+        )
+    content = build_owner_brief_html(enriched)
+    return Response(
+        content=content,
+        media_type="text/html; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="hmg-incident-{incident_id}.html"'
+        },
+    )
 
 
 @app.post("/api/quarantine/{ip}")
@@ -650,6 +722,7 @@ async def get_settings(
             row["key"]: json.loads(row["value_json"]) for row in rows
         }
         result.setdefault("auto_block_enabled", get_auto_block_enabled())
+        result["alerts_configured"] = get_alerts_configured()
         return result
     finally:
         conn.close()
