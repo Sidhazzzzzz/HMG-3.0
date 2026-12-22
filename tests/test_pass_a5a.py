@@ -50,9 +50,11 @@ def test_refuses_default_secrets_without_dev_opt_in(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("HMG_ALLOW_DEV_DEFAULTS", "0")
+    monkeypatch.setenv("HMG_AUTH_DISABLED", "false")
     monkeypatch.delenv("HMG_OWNER_PIN", raising=False)
     monkeypatch.delenv("HMG_ANALYST_PASSWORD", raising=False)
     monkeypatch.delenv("HMG_INGEST_KEY", raising=False)
+    monkeypatch.delenv("HMG_AUTH_SECRET", raising=False)
 
     with pytest.raises(RuntimeError, match="HMG_OWNER_PIN"):
         validate_security_config()
@@ -66,10 +68,25 @@ def test_refuses_default_secrets_without_dev_opt_in(
     with pytest.raises(RuntimeError, match="Refusing to start"):
         validate_security_config()
 
-    # Strong non-default values pass cleanly without dev flag
+    # Strong credentials still fail if HMG_AUTH_SECRET is missing or too short
     monkeypatch.setenv("HMG_OWNER_PIN", "948271")
     monkeypatch.setenv("HMG_ANALYST_PASSWORD", "Str0ng-Lab-Pass-!2026")
     monkeypatch.setenv("HMG_INGEST_KEY", "k9x-unique-ingest-secret-2026")
+    with pytest.raises(RuntimeError, match="HMG_AUTH_SECRET"):
+        validate_security_config()
+
+    monkeypatch.setenv("HMG_AUTH_SECRET", "too-short")
+    with pytest.raises(RuntimeError, match="HMG_AUTH_SECRET"):
+        validate_security_config()
+
+    # Strong secret still fails if HMG_AUTH_DISABLED=true in production
+    monkeypatch.setenv("HMG_AUTH_SECRET", "s3cr3t-production-hmac-key-2026")
+    monkeypatch.setenv("HMG_AUTH_DISABLED", "true")
+    with pytest.raises(RuntimeError, match="HMG_AUTH_DISABLED"):
+        validate_security_config()
+
+    # Complete strong production config passes cleanly without dev flag
+    monkeypatch.setenv("HMG_AUTH_DISABLED", "false")
     validate_security_config()
     validate_ingest_key_config()
 

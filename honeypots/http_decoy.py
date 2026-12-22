@@ -101,17 +101,17 @@ def _extract_credentials(raw_body: bytes, content_type: str) -> dict[str, Any]:
         try:
             parsed = json.loads(text)
             if isinstance(parsed, dict):
-                return _redact_credentials(parsed)
-            return {"json_body": parsed}
+                return common.sanitize_details(_redact_credentials(parsed))
+            return {"json_body": common.sanitize_details(parsed)}
         except json.JSONDecodeError:
-            return {"raw_body": text}
+            return {"raw_body_redacted": True, "body_length": len(raw_body)}
 
     if "application/x-www-form-urlencoded" in lowered_ct:
         parsed_qs = parse_qs(text, keep_blank_values=True)
         extracted = {k: v[0] if len(v) == 1 else v for k, v in parsed_qs.items()}
-        return _redact_credentials(extracted)
+        return common.sanitize_details(_redact_credentials(extracted))
 
-    return {"raw_body": text}
+    return {"raw_body_redacted": True, "body_length": len(raw_body)}
 
 
 def create_http_decoy_app(
@@ -175,7 +175,7 @@ def create_http_decoy_app(
         client_host = request.client.host if request.client else "unknown"
         client_port = request.client.port if request.client else None
         user_agent = request.headers.get("user-agent", "")
-        query_params = dict(request.query_params)
+        query_params = common.sanitize_details(dict(request.query_params))
 
         raw_body = await request.body()
         credentials = _extract_credentials(

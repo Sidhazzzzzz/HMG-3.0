@@ -77,11 +77,18 @@ def is_dev_defaults_allowed() -> bool:
 
 
 def validate_security_config() -> None:
-    """Refuse startup if required secrets are missing or left on public defaults."""
+    """Refuse startup if required secrets are missing, weak, or auth is disabled."""
     if is_dev_defaults_allowed():
         return
 
     issues: list[str] = []
+    if is_auth_disabled():
+        issues.append("HMG_AUTH_DISABLED must not be enabled in production")
+
+    auth_secret = os.environ.get("HMG_AUTH_SECRET", "")
+    if not auth_secret or len(auth_secret) < 16:
+        issues.append("HMG_AUTH_SECRET (must be at least 16 characters)")
+
     owner_pin = os.environ.get("HMG_OWNER_PIN", "")
     analyst_password = os.environ.get("HMG_ANALYST_PASSWORD", "")
     ingest_key = os.environ.get("HMG_INGEST_KEY", "")
@@ -95,7 +102,7 @@ def validate_security_config() -> None:
 
     if issues:
         raise RuntimeError(
-            "Refusing to start with missing or default secrets: "
+            "Refusing to start with invalid or default security config: "
             + ", ".join(issues)
             + ". Set strong environment variables or set HMG_ALLOW_DEV_DEFAULTS=1 for local dev/tests."
         )
@@ -224,7 +231,7 @@ def get_current_user(
     return AuthUser(actor=claims["actor"], role=claims["role"])
 
 
-def require_owner(user: AuthUser = Depends(get_current_user)) -> AuthUser:
+def require_operator(user: AuthUser = Depends(get_current_user)) -> AuthUser:
     """Allow both owner and analyst roles."""
     if user.role not in ("owner", "analyst"):
         raise HTTPException(
@@ -232,6 +239,10 @@ def require_owner(user: AuthUser = Depends(get_current_user)) -> AuthUser:
             detail="Owner or analyst role required",
         )
     return user
+
+
+# Backwards-compatible alias for any external callers/tests.
+require_owner = require_operator
 
 
 def require_analyst(user: AuthUser = Depends(get_current_user)) -> AuthUser:

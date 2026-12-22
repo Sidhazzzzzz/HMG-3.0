@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+from typing import Any
 
 import httpx
 
@@ -60,14 +61,75 @@ def validate_ingest_key_config() -> None:
         )
 
 
+SENSITIVE_KEY_TOKENS = (
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "api_key",
+    "authorization",
+    "access_token",
+    "client_secret",
+    "credential",
+)
+
+
+def _is_sensitive_key(key: str) -> bool:
+    lowered = key.lower()
+    return any(tok in lowered for tok in SENSITIVE_KEY_TOKENS)
+
+
+def sanitize_details(
+    obj: Any,
+    max_depth: int = 4,
+    max_str_len: int = 256,
+) -> Any:
+    """Recursively redact secret-like keys and truncate oversized strings."""
+    if max_depth <= 0 and isinstance(obj, (dict, list, tuple)):
+        return "[TRUNCATED]"
+
+    if isinstance(obj, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in obj.items():
+            key_str = str(k)
+            if key_str in ("password_redacted", "password_length"):
+                cleaned[key_str] = v
+            elif key_str.lower() == "credentials" and isinstance(v, dict):
+                cleaned[key_str] = sanitize_details(
+                    v, max_depth=max_depth - 1, max_str_len=max_str_len
+                )
+            elif _is_sensitive_key(key_str):
+                cleaned[key_str] = "[REDACTED]"
+            else:
+                cleaned[key_str] = sanitize_details(
+                    v, max_depth=max_depth - 1, max_str_len=max_str_len
+                )
+        return cleaned
+
+    if isinstance(obj, (list, tuple)):
+        return [
+            sanitize_details(item, max_depth=max_depth - 1, max_str_len=max_str_len)
+            for item in obj
+        ]
+
+    if isinstance(obj, str):
+        if len(obj) > max_str_len:
+            return obj[:max_str_len] + "...[TRUNCATED]"
+        return obj
+
+    return obj
+
+
 async def emit_event(
     event: HoneypotEventIn,
     backend_url: str | None = None,
     timeout: float = DEFAULT_POST_TIMEOUT,
 ) -> bool:
-    """POST a HoneypotEventIn payload to the backend without crashing on failure."""
+    """POST a sanitized HoneypotEventIn payload to the backend without crashing."""
     url = backend_url or get_backend_url()
     payload = event.model_dump(mode="json")
+    payload["details"] = sanitize_details(payload.get("details") or {})
     headers = {"X-HMG-Ingest-Key": get_ingest_key()}
 
     try:

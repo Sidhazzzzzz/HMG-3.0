@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +30,8 @@ from backend.containment import (
 )
 from backend.db import init_db, verify_audit_chain
 from backend.devices import lookup_mac_address, resolve_friendly_name
-from backend.main import app, reset_login_rate_limiter
+from backend import main as main_module
+from backend.main import app, reset_login_rate_limiter, reset_ws_tickets
 
 
 INGEST_HEADERS = {"X-HMG-Ingest-Key": DEFAULT_INGEST_KEY}
@@ -51,11 +53,13 @@ def api_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setenv("HMG_AUTH_DISABLED", "false")
     reset_dry_run_rules()
     reset_login_rate_limiter()
+    reset_ws_tickets()
     init_db()
     with TestClient(app) as client:
         yield client
     reset_dry_run_rules()
     reset_login_rate_limiter()
+    reset_ws_tickets()
 
 
 def test_auth_and_rbac_enforcement(api_client: TestClient) -> None:
@@ -471,19 +475,45 @@ def test_settings_disable_auto_block_keeps_high_risk_pending_and_ws(
         json={"auto_block_enabled": False},
     )
 
-    # Unauthenticated and invalid-token WebSocket connections rejected with 1008
+    # Missing ticket, legacy ?token= JWT, and invalid tickets are rejected with 1008
+    raw_jwt = analyst_headers["Authorization"].split(" ", 1)[1]
     with pytest.raises(WebSocketDisconnect) as exc_missing:
         with api_client.websocket_connect("/ws"):
             pass
     assert exc_missing.value.code == 1008
 
+    with pytest.raises(WebSocketDisconnect) as exc_legacy_token:
+        with api_client.websocket_connect(f"/ws?token={raw_jwt}"):
+            pass
+    assert exc_legacy_token.value.code == 1008
+
     with pytest.raises(WebSocketDisconnect) as exc_invalid:
-        with api_client.websocket_connect("/ws?token=invalid.jwt.token"):
+        with api_client.websocket_connect("/ws?ticket=invalid-ticket"):
             pass
     assert exc_invalid.value.code == 1008
 
-    ws_token = analyst_headers["Authorization"].split(" ", 1)[1]
-    with api_client.websocket_connect(f"/ws?token={ws_token}") as ws:
+    # Unauthenticated ws-ticket request is rejected
+    assert api_client.post("/api/ws-ticket").status_code == 401
+
+    # Expired ticket is rejected with 1008
+    expired_resp = api_client.post("/api/ws-ticket", headers=analyst_headers)
+    assert expired_resp.status_code == 200
+    expired_ticket = expired_resp.json()["ticket"]
+    main_module._WS_TICKETS[expired_ticket] = (
+        "analyst:analyst",
+        "analyst",
+        time.monotonic() - 1.0,
+    )
+    with pytest.raises(WebSocketDisconnect) as exc_expired:
+        with api_client.websocket_connect(f"/ws?ticket={expired_ticket}"):
+            pass
+    assert exc_expired.value.code == 1008
+
+    # Valid single-use ticket connects cleanly and receives broadcasts
+    ticket_resp = api_client.post("/api/ws-ticket", headers=analyst_headers)
+    assert ticket_resp.status_code == 200
+    ws_ticket = ticket_resp.json()["ticket"]
+    with api_client.websocket_connect(f"/ws?ticket={ws_ticket}") as ws:
         api_client.post(
             "/api/events",
             headers=INGEST_HEADERS,
@@ -523,6 +553,12 @@ def test_settings_disable_auto_block_keeps_high_risk_pending_and_ws(
         assert resp.json()["incident"]["status"] == "pending_approval"
         assert any(tag["id"] == "T1105" for tag in resp.json()["mitre_tags"])
         assert get_active_rules() == []
+
+    # Reusing the consumed ticket MUST be rejected with 1008
+    with pytest.raises(WebSocketDisconnect) as exc_reused:
+        with api_client.websocket_connect(f"/ws?ticket={ws_ticket}"):
+            pass
+    assert exc_reused.value.code == 1008
 
     # Manual quarantine by owner, protected IP still blocked with 400
     q_resp = api_client.post("/api/quarantine/10.10.10.20", headers=owner_headers)
@@ -921,6 +957,60 @@ def test_security_headers_and_login_rate_limit(api_client: TestClient) -> None:
         blocked.json()["detail"]
         == "Too many failed login attempts. Try again in 60 seconds."
     )
+
+
+def test_protection_audit_actors_for_owner_and_analyst(
+    api_client: TestClient,
+) -> None:
+    owner_headers = _login_headers(api_client, pin="1234")
+    analyst_headers = _login_headers(
+        api_client, username="analyst", password="hmg-analyst-2026"
+    )
+
+    # Owner must supply PIN to disable auto_block
+    no_pin = api_client.post(
+        "/api/protection",
+        headers=owner_headers,
+        json={"auto_block": False},
+    )
+    assert no_pin.status_code == 401
+
+    owner_off = api_client.post(
+        "/api/protection",
+        headers=owner_headers,
+        json={"auto_block": False, "pin": "1234"},
+    )
+    assert owner_off.status_code == 200
+    assert owner_off.json()["auto_block"] is False
+
+    # Analyst toggles directly without PIN via /api/protection
+    analyst_on = api_client.post(
+        "/api/protection",
+        headers=analyst_headers,
+        json={"auto_block": True},
+    )
+    assert analyst_on.status_code == 200
+    assert analyst_on.json()["auto_block"] is True
+
+    # Analyst delegate /api/settings/auto-block also logs analyst actor
+    analyst_off = api_client.post(
+        "/api/settings/auto-block",
+        headers=analyst_headers,
+        json={"auto_block_enabled": False},
+    )
+    assert analyst_off.status_code == 200
+    assert analyst_off.json()["auto_block"] is False
+
+    audit_rows = api_client.get("/api/audit", headers=analyst_headers).json()
+    prot_actors = [
+        r["actor"] for r in audit_rows if r["action"] == "protection_updated"
+    ]
+    assert prot_actors == [
+        "analyst:analyst",
+        "analyst:analyst",
+        "owner:clinic-staff",
+    ]
+    assert verify_audit_chain()["valid"] is True
 
 
 

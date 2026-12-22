@@ -123,6 +123,7 @@ describe('Pass A.5b Frontend Truthful State & UX Guardrails', () => {
       vi.fn(async (url, init) => {
         const u = String(url)
         if (u.endsWith('/api/auth/me')) return jsonResponse({ actor: 'owner:clinic-staff', role: 'owner' })
+        if (u.endsWith('/api/ws-ticket') && init?.method === 'POST') return jsonResponse({ ticket: 'test-ws-ticket' })
         if (u.endsWith('/api/protection') && (!init?.method || init.method === 'GET')) {
           return jsonResponse({ auto_block: true, auto_block_enabled: true })
         }
@@ -166,6 +167,7 @@ describe('Pass A.5b Frontend Truthful State & UX Guardrails', () => {
       vi.fn(async (url, init) => {
         const u = String(url)
         if (u.endsWith('/api/auth/me')) return jsonResponse({ actor: 'analyst:analyst', role: 'analyst' })
+        if (u.endsWith('/api/ws-ticket') && init?.method === 'POST') return jsonResponse({ ticket: 'test-ws-ticket' })
         if (u.endsWith('/api/protection') && (!init?.method || init.method === 'GET')) {
           return jsonResponse({ auto_block: true, auto_block_enabled: true })
         }
@@ -242,6 +244,7 @@ describe('Pass A.5b Frontend Truthful State & UX Guardrails', () => {
       vi.fn(async (url, init) => {
         const u = String(url)
         if (u.endsWith('/api/auth/me')) return jsonResponse({ actor: 'owner:clinic-staff', role: 'owner' })
+        if (u.endsWith('/api/ws-ticket') && init?.method === 'POST') return jsonResponse({ ticket: 'test-ws-ticket' })
         if (u.endsWith('/api/protection')) return jsonResponse({ auto_block: true })
         if (u.includes('/api/incidents?view=owner')) return jsonResponse([BASE_INCIDENTS.blocked])
         if (u.endsWith('/api/devices')) return jsonResponse([])

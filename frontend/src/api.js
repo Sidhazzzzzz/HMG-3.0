@@ -124,6 +124,10 @@ export function fetchMe() {
   return request('/api/auth/me')
 }
 
+export function fetchWsTicket() {
+  return request('/api/ws-ticket', { method: 'POST' })
+}
+
 export function fetchEvents(sourceIp = null, limit = 100) {
   const params = new URLSearchParams()
   if (sourceIp) params.set('source_ip', sourceIp)
@@ -281,11 +285,23 @@ export function connectGatewayWebSocket({
     }
   }
 
-  function open() {
+  async function open() {
     if (closed || !token) return
     onStatusChange?.('reconnecting')
 
-    const url = `${WS_URL}?token=${encodeURIComponent(token)}`
+    let ticket
+    try {
+      const res = await fetchWsTicket()
+      ticket = res?.ticket
+      if (!ticket) throw new Error('Missing WebSocket ticket')
+    } catch {
+      if (closed) return
+      scheduleReconnect()
+      return
+    }
+    if (closed) return
+
+    const url = `${WS_URL}?ticket=${encodeURIComponent(ticket)}`
     try {
       ws = new WebSocket(url)
     } catch {

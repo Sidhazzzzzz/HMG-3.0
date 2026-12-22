@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import secrets
 import subprocess
 import time
 from contextlib import asynccontextmanager
@@ -36,10 +37,9 @@ from backend.auth import (
     is_auth_disabled,
     is_dev_defaults_allowed,
     require_analyst,
-    require_owner,
+    require_operator,
     validate_security_config,
     verify_ingest_key,
-    verify_token,
 )
 from backend.containment import (
     NFT_SET_NAME,
@@ -157,6 +157,20 @@ app.add_middleware(
 LOGIN_RATE_LIMIT_MAX_FAILURES = 5
 LOGIN_RATE_LIMIT_WINDOW_SECONDS = 60.0
 _FAILED_LOGIN_ATTEMPTS: dict[str, list[float]] = {}
+
+WS_TICKET_TTL_SECONDS = 30.0
+_WS_TICKETS: dict[str, tuple[str, str, float]] = {}
+
+
+def _prune_ws_tickets(now: float) -> None:
+    expired = [t for t, (_actor, _role, exp) in _WS_TICKETS.items() if exp <= now]
+    for ticket in expired:
+        _WS_TICKETS.pop(ticket, None)
+
+
+def reset_ws_tickets() -> None:
+    """Clear in-memory WebSocket tickets (intended for tests)."""
+    _WS_TICKETS.clear()
 
 
 def reset_login_rate_limiter() -> None:
@@ -299,16 +313,28 @@ def _enrich_incident(
     return payload
 
 
+@app.post("/api/ws-ticket")
+async def create_ws_ticket(
+    user: AuthUser = Depends(require_operator),
+) -> dict[str, Any]:
+    now = time.monotonic()
+    _prune_ws_tickets(now)
+    ticket = secrets.token_urlsafe(24)
+    _WS_TICKETS[ticket] = (user.actor, user.role, now + WS_TICKET_TTL_SECONDS)
+    return {"ticket": ticket, "expires_in": int(WS_TICKET_TTL_SECONDS)}
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
     if not is_auth_disabled():
-        token = websocket.query_params.get("token")
-        if not token:
+        now = time.monotonic()
+        _prune_ws_tickets(now)
+        ticket = websocket.query_params.get("ticket")
+        if not ticket:
             await websocket.close(code=1008)
             return
-        try:
-            verify_token(token)
-        except ValueError:
+        entry = _WS_TICKETS.pop(ticket, None)
+        if entry is None or entry[2] <= now:
             await websocket.close(code=1008)
             return
 
@@ -426,7 +452,7 @@ async def list_events(
 
 @app.get("/api/devices")
 async def list_devices(
-    _user: AuthUser = Depends(require_owner),
+    _user: AuthUser = Depends(require_operator),
 ) -> list[dict[str, Any]]:
     conn = get_connection()
     try:
@@ -472,7 +498,7 @@ async def list_devices(
 @app.get("/api/incidents")
 async def list_incidents(
     view: str | None = Query(default=None),
-    _user: AuthUser = Depends(require_owner),
+    _user: AuthUser = Depends(require_operator),
 ) -> list[dict[str, Any]]:
     enforced_ips = get_enforced_ips()
     conn = get_connection()
@@ -492,7 +518,7 @@ async def list_incidents(
 @app.get("/api/incidents/{incident_id}")
 async def get_incident(
     incident_id: int,
-    _user: AuthUser = Depends(require_owner),
+    _user: AuthUser = Depends(require_operator),
 ) -> dict[str, Any]:
     conn = get_connection()
     try:
@@ -510,7 +536,7 @@ async def get_incident(
 async def export_incident(
     incident_id: int,
     format: str = Query(..., alias="format"),
-    user: AuthUser = Depends(require_owner),
+    user: AuthUser = Depends(require_operator),
 ) -> Response:
     fmt = format.strip().lower()
     if fmt not in ("stix", "blocklist", "brief"):
@@ -573,7 +599,7 @@ async def export_incident(
 @app.post("/api/quarantine/{ip}")
 async def manual_quarantine(
     ip: str,
-    user: AuthUser = Depends(require_owner),
+    user: AuthUser = Depends(require_operator),
 ) -> dict[str, Any]:
     friendly_name = resolve_friendly_name(ip)
     reason = f"{friendly_name} was manually blocked by {user.actor}."
@@ -674,7 +700,7 @@ async def manual_quarantine(
 @app.post("/api/release/{ip}")
 async def manual_release(
     ip: str,
-    user: AuthUser = Depends(require_owner),
+    user: AuthUser = Depends(require_operator),
 ) -> dict[str, Any]:
     try:
         release_result = release_ip(ip)
@@ -744,7 +770,7 @@ async def manual_release(
 @app.post("/api/incidents/{incident_id}/dismiss")
 async def dismiss_incident(
     incident_id: int,
-    user: AuthUser = Depends(require_owner),
+    user: AuthUser = Depends(require_operator),
 ) -> dict[str, Any]:
     now_iso = utc_now_iso()
     conn = get_connection()
@@ -863,7 +889,7 @@ async def get_settings(
 
 @app.get("/api/protection")
 async def get_protection(
-    _user: AuthUser = Depends(require_owner),
+    _user: AuthUser = Depends(require_operator),
 ) -> dict[str, bool]:
     enabled = get_auto_block_enabled()
     return {"auto_block": enabled, "auto_block_enabled": enabled}
@@ -873,7 +899,7 @@ async def get_protection(
 async def update_protection(
     body: ProtectionUpdateRequest,
     request: Request,
-    user: AuthUser = Depends(require_owner),
+    user: AuthUser = Depends(require_operator),
 ) -> dict[str, bool]:
     current = get_auto_block_enabled()
     if body.auto_block is not None:
@@ -910,21 +936,20 @@ async def update_protection(
 
 @app.post("/api/settings/auto-block")
 async def toggle_auto_block(
+    request: Request,
     body: AutoBlockToggleRequest | None = None,
     user: AuthUser = Depends(require_analyst),
 ) -> dict[str, Any]:
-    current = get_auto_block_enabled()
+    desired: bool | None = None
     if body is not None and body.auto_block_enabled is not None:
-        new_value = body.auto_block_enabled
+        desired = body.auto_block_enabled
     elif body is not None and body.enabled is not None:
-        new_value = body.enabled
-    else:
-        new_value = not current
-
-    _set_auto_block_setting(new_value, actor=user.actor, action="settings_updated")
-    payload = {"auto_block": new_value, "auto_block_enabled": new_value}
-    await ws_manager.broadcast("settings_updated", payload)
-    return payload
+        desired = body.enabled
+    return await update_protection(
+        ProtectionUpdateRequest(auto_block=desired),
+        request=request,
+        user=user,
+    )
 
 
 FRONTEND_DIST_DIR = Path(__file__).resolve().parent.parent / "frontend" / "dist"

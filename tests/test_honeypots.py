@@ -314,3 +314,64 @@ def test_protected_portal_heartbeat_returns_200_json() -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+def test_recursive_telemetry_sanitization_and_http_secret_redaction(
+    captured_backend_posts: list[tuple[str, dict[str, Any]]],
+) -> None:
+    app = create_http_decoy_app(bind_host="10.10.10.1", bind_port=8088)
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=app, client=("10.10.10.10", 51999))
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://10.10.10.1:8088",
+        ) as client:
+            await client.post(
+                "/api/patients?token=query-secret-1&api_key=query-key-2&page=1",
+                json={
+                    "nested": {
+                        "access_token": "nested-access-tok",
+                        "client_secret": "nested-client-sec",
+                        "note": "x" * 400,
+                    },
+                    "items": [
+                        {"authorization": "Bearer array-auth-tok"},
+                        {"passwd": "array-password-val"},
+                    ],
+                },
+            )
+            await client.post(
+                "/login",
+                content=b"raw-unparsed-super-secret-body",
+                headers={"Content-Type": "text/plain"},
+            )
+
+    asyncio.run(_run())
+
+    assert len(captured_backend_posts) == 2
+    nested_payload = captured_backend_posts[0][1]["details"]
+    serialized_nested = str(nested_payload)
+    for leaked in (
+        "query-secret-1",
+        "query-key-2",
+        "nested-access-tok",
+        "nested-client-sec",
+        "array-auth-tok",
+        "array-password-val",
+    ):
+        assert leaked not in serialized_nested
+
+    assert nested_payload["query_params"]["token"] == "[REDACTED]"
+    assert nested_payload["query_params"]["api_key"] == "[REDACTED]"
+    assert nested_payload["query_params"]["page"] == "1"
+    assert nested_payload["credentials"]["nested"]["access_token"] == "[REDACTED]"
+    assert nested_payload["credentials"]["nested"]["client_secret"] == "[REDACTED]"
+    assert nested_payload["credentials"]["nested"]["note"].endswith("...[TRUNCATED]")
+    assert nested_payload["credentials"]["items"][0]["authorization"] == "[REDACTED]"
+    assert nested_payload["credentials"]["items"][1]["passwd"] == "[REDACTED]"
+
+    raw_payload = captured_backend_posts[1][1]["details"]
+    assert "raw-unparsed-super-secret-body" not in str(raw_payload)
+    assert raw_payload["credentials"]["raw_body_redacted"] is True
+    assert raw_payload["credentials"]["body_length"] == len(b"raw-unparsed-super-secret-body")

@@ -1,11 +1,11 @@
-"""Reproducible benchmark for HMG 3.0 Time-to-Block and False Positive Rate.
+"""Reproducible benchmark for HMG 3.0 Trigger-to-Enforcement and False Positive Rate.
 
 Usage:
   Dry-run (local / CI, no sudo or namespaces needed):
     HMG_ALLOW_DEV_DEFAULTS=1 venv/bin/python scripts/benchmark.py --dry-run
 
   Live lab mode (requires setup_lab.sh, running FastAPI backend, and nftables):
-    HMG_INGEST_KEY=<your-key> venv/bin/python scripts/benchmark.py --runs 10
+    HMG_INGEST_KEY=<your-key> venv/bin/python scripts/benchmark.py --runs 30
 """
 
 from __future__ import annotations
@@ -264,8 +264,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--runs",
         type=int,
-        default=10,
-        help="Number of Time-to-Block attack sequences (default: 10)",
+        default=30,
+        help="Number of Trigger-to-Enforcement attack sequences (default: 30)",
     )
     parser.add_argument(
         "--benign-count",
@@ -314,7 +314,10 @@ def main(argv: list[str] | None = None) -> int:
     t_max = max(timings_ms) if timings_ms else 0.0
     fp_rate = (false_positives / args.benign_count * 100.0) if args.benign_count else 0.0
 
-    print(f"  Time-to-Block (ms): min={t_min:.2f}  p50={p50:.2f}  p95={p95:.2f}  max={t_max:.2f}")
+    print(
+        f"  Trigger-to-Enforcement (ms): min={t_min:.2f}  p50={p50:.2f}  "
+        f"p95={p95:.2f}  max={t_max:.2f}"
+    )
     print(f"  Blocks Enforced:    {len(timings_ms)}/{args.runs} (missed={missed_blocks})")
     print(f"  False Positives:    {false_positives}/{args.benign_count} ({fp_rate:.2f}%)")
     print_tool_compatibility(args.gateway)
