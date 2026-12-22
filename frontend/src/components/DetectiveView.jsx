@@ -1,5 +1,4 @@
-import { Download } from 'lucide-react'
-import { AnimatePresence, motion } from 'motion/react'
+import { useState } from 'react'
 import {
   deriveProtocolTags,
   formatUtcTime,
@@ -8,49 +7,232 @@ import {
 } from '../api'
 import AuditPanel from './AuditPanel'
 import FirewallPanel from './FirewallPanel'
-import SessionReplay from './SessionReplay'
-import TopologyMap from './TopologyMap'
+import IncidentInspector from './IncidentInspector'
+import SlidingNumber from './SlidingNumber'
+import TopologyView from './TopologyView'
 
-function getRiskAccent(score) {
-  if (score >= 70) {
-    return {
-      text: 'text-[#ef4444]',
-      bar: 'bg-[#ef4444]',
-      badge:
-        'text-[#ef4444] bg-[rgba(239,68,68,0.10)] border border-[rgba(239,68,68,0.28)]',
-    }
-  }
-  if (score >= 40) {
-    return {
-      text: 'text-[#f59e0b]',
-      bar: 'bg-[#f59e0b]',
-      badge:
-        'text-[#f59e0b] bg-[rgba(245,158,11,0.10)] border border-[rgba(245,158,11,0.28)]',
-    }
-  }
-  return {
-    text: 'text-[#22c55e]',
-    bar: 'bg-[#22c55e]',
-    badge:
-      'text-[#22c55e] bg-[rgba(34,197,94,0.10)] border border-[rgba(34,197,94,0.28)]',
-  }
+function riskBarColor(score) {
+  if (score >= 70) return 'var(--hmg-danger)'
+  if (score >= 40) return 'var(--hmg-warn)'
+  return 'var(--hmg-safe)'
 }
 
-const IOC_FIELDS = [
-  { key: 'ips', label: 'IP Addresses' },
-  { key: 'paths', label: 'HTTP Paths' },
-  { key: 'urls', label: 'URLs' },
-  { key: 'usernames', label: 'Usernames' },
-  { key: 'commands', label: 'Commands' },
-  { key: 'shares', label: 'SMB Shares' },
-  { key: 'user_agents', label: 'User-Agents' },
-]
+function IncidentsTable({ incidents = [], selectedId, onSelect }) {
+  return (
+    <section
+      className="border rounded-md overflow-hidden"
+      style={{
+        backgroundColor: 'var(--hmg-surface)',
+        borderColor: 'var(--hmg-border)',
+      }}
+    >
+      <div
+        className="px-4 h-10 border-b flex items-center justify-between"
+        style={{ borderColor: 'var(--hmg-border)' }}
+      >
+        <h3 className="text-xs font-semibold tracking-tight">Incidents</h3>
+        <span
+          className="font-mono-tech text-[11px]"
+          style={{ color: 'var(--hmg-text-muted)' }}
+        >
+          {incidents.length} total
+        </span>
+      </div>
+
+      {incidents.length === 0 ? (
+        <div
+          className="px-4 py-6 text-xs"
+          style={{ color: 'var(--hmg-text-muted)' }}
+        >
+          Waiting for correlated honeypot incidents...
+        </div>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left text-xs">
+            <thead>
+              <tr
+                className="border-b font-mono-tech text-[10px] uppercase tracking-wider h-8"
+                style={{
+                  backgroundColor: 'var(--hmg-well)',
+                  borderColor: 'var(--hmg-border)',
+                  color: 'var(--hmg-text-muted)',
+                }}
+              >
+                <th className="px-3 font-medium">ID</th>
+                <th className="px-3 font-medium">Source Device</th>
+                <th className="px-3 font-medium">Status</th>
+                <th className="px-3 font-medium">Risk</th>
+                <th className="px-3 font-medium">Protocols</th>
+                <th className="px-3 font-medium">MITRE v20.1</th>
+                <th className="px-3 font-medium text-right">Last Seen</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y" style={{ borderColor: 'var(--hmg-border)' }}>
+              {incidents.map((inc) => {
+                const selected = inc.id === selectedId
+                const meta = getStatusMeta(inc.status)
+                const tier = getRiskTierMeta(inc.risk_tier)
+                const protocols = deriveProtocolTags(inc)
+                const score = inc.risk_score ?? 0
+
+                return (
+                  <tr
+                    key={inc.id}
+                    onClick={() => onSelect(inc.id)}
+                    className="h-[38px] cursor-pointer border-b last:border-b-0 transition-colors"
+                    style={{
+                      borderColor: 'var(--hmg-border)',
+                      backgroundColor: selected
+                        ? 'var(--hmg-hover)'
+                        : 'transparent',
+                    }}
+                  >
+                    <td
+                      className="px-3 font-mono-tech text-[11px]"
+                      style={{ color: 'var(--hmg-text-muted)' }}
+                    >
+                      #{inc.id}
+                    </td>
+                    <td className="px-3">
+                      <span className="font-mono-tech text-xs font-medium">
+                        {inc.source_ip}
+                      </span>{' '}
+                      <span
+                        className="text-[11px] hidden xl:inline"
+                        style={{ color: 'var(--hmg-text-muted)' }}
+                      >
+                        {inc.friendly_name}
+                      </span>
+                    </td>
+                    <td className="px-3">
+                      <div className="inline-flex items-center gap-1.5 flex-wrap">
+                        <span
+                          className="inline-flex items-center gap-1.5 font-mono-tech text-[10px]"
+                          style={{
+                            color:
+                              meta.tone === 'danger'
+                                ? 'var(--hmg-danger)'
+                                : meta.tone === 'warn'
+                                  ? 'var(--hmg-warn)'
+                                  : meta.tone === 'safe'
+                                    ? 'var(--hmg-safe)'
+                                    : 'var(--hmg-text-muted)',
+                          }}
+                        >
+                          <span
+                            className="w-1.5 h-1.5 rounded-full"
+                            style={{
+                              backgroundColor:
+                                meta.tone === 'danger'
+                                  ? 'var(--hmg-danger)'
+                                  : meta.tone === 'warn'
+                                    ? 'var(--hmg-warn)'
+                                    : meta.tone === 'safe'
+                                      ? 'var(--hmg-safe)'
+                                      : 'var(--hmg-text-muted)',
+                            }}
+                          />
+                          {meta.socLabel}
+                        </span>
+                        {(inc.status === 'auto_quarantined' ||
+                          inc.status === 'quarantined') &&
+                          inc.enforced === false && (
+                            <span
+                              className="font-mono-tech text-[9px] font-medium px-1 py-[1px] rounded border"
+                              style={{
+                                borderColor: 'var(--hmg-warn)',
+                                color: 'var(--hmg-warn)',
+                                backgroundColor: 'var(--hmg-well)',
+                              }}
+                            >
+                              ENDED
+                            </span>
+                          )}
+                      </div>
+                    </td>
+                    <td className="px-3">
+                      <div className="flex items-center gap-2">
+                        <SlidingNumber
+                          value={score}
+                          className="text-xs font-semibold w-7"
+                        />
+                        <div
+                          className="w-14 h-1 rounded-sm overflow-hidden hidden sm:block"
+                          style={{ backgroundColor: 'var(--hmg-border)' }}
+                        >
+                          <div
+                            className="h-full"
+                            style={{
+                              width: `${Math.min(100, score)}%`,
+                              backgroundColor: riskBarColor(score),
+                            }}
+                          />
+                        </div>
+                        <span
+                          className="font-mono-tech text-[9px] hidden md:inline"
+                          style={{ color: 'var(--hmg-text-muted)' }}
+                        >
+                          {tier.label}
+                        </span>
+                      </div>
+                    </td>
+                    <td className="px-3">
+                      <div className="flex flex-wrap gap-1">
+                        {protocols.map((p) => (
+                          <span
+                            key={p}
+                            className="font-mono-tech text-[10px] px-1.5 py-0.2 rounded border"
+                            style={{
+                              borderColor: 'var(--hmg-border)',
+                              backgroundColor: 'var(--hmg-well)',
+                              color: 'var(--hmg-text-secondary)',
+                            }}
+                          >
+                            {p}
+                          </span>
+                        ))}
+                      </div>
+                    </td>
+                    <td className="px-3">
+                      <div className="flex flex-wrap gap-1">
+                        {(inc.mitre_tags || []).slice(0, 3).map((tag) => (
+                          <span
+                            key={tag.id}
+                            className="font-mono-tech text-[10px] px-1.5 py-0.2 rounded border"
+                            style={{
+                              borderColor: 'var(--hmg-border)',
+                              color: 'var(--hmg-warn)',
+                              backgroundColor: 'var(--hmg-well)',
+                            }}
+                          >
+                            {tag.id}
+                          </span>
+                        ))}
+                      </div>
+                    </td>
+                    <td
+                      className="px-3 font-mono-tech text-[11px] text-right whitespace-nowrap"
+                      style={{ color: 'var(--hmg-text-muted)' }}
+                    >
+                      {formatUtcTime(inc.last_seen)}
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  )
+}
 
 export default function DetectiveView({
+  section = 'overview',
   incidents = [],
   devices = [],
-  selectedIncidentId,
   selectedIncidentDetail,
+  inspectorOpen,
   detailLoading,
   firewallState,
   firewallLoading,
@@ -61,7 +243,8 @@ export default function DetectiveView({
   togglingAutoBlock,
   alertsConfigured = { webhook: false, telegram: false },
   busyAction,
-  onSelectIncident,
+  onOpenInspector,
+  onCloseInspector,
   onToggleAutoBlock,
   onBlockDevice,
   onReleaseDevice,
@@ -70,468 +253,213 @@ export default function DetectiveView({
   onRefreshFirewall,
   onVerifyAudit,
 }) {
-  const activeIncident =
-    selectedIncidentDetail &&
-    selectedIncidentDetail.id === selectedIncidentId
-      ? selectedIncidentDetail
-      : incidents.find((inc) => inc.id === selectedIncidentId) || null
+  const [selectedIp, setSelectedIp] = useState(null)
+  const [selectedProtocol, setSelectedProtocol] = useState(null)
+  const [replayState, setReplayState] = useState(null)
 
-  const activeMeta = activeIncident ? getStatusMeta(activeIncident.status) : null
-  const activeTier = activeIncident
-    ? getRiskTierMeta(activeIncident.risk_tier)
-    : null
-  const activeRisk = activeIncident
-    ? getRiskAccent(activeIncident.risk_score ?? 0)
-    : null
+  const blockedCount = (firewallState?.elements || firewallState?.rules || []).length
+  const highCount = incidents.filter((inc) => inc.risk_tier === 'high').length
+  const mediumCount = incidents.filter((inc) => inc.risk_tier === 'medium').length
+
+  const filteredIncidents = incidents.filter((inc) => {
+    if (selectedIp && inc.source_ip !== selectedIp) return false
+    if (selectedProtocol && !deriveProtocolTags(inc).includes(selectedProtocol)) {
+      return false
+    }
+    return true
+  })
 
   return (
-    <main className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
-      {/* Left Sidebar (320px fixed width on desktop) */}
-      <aside className="w-full lg:w-80 shrink-0 bg-[#101217] border-b lg:border-b-0 lg:border-r border-[#222631] flex flex-col min-h-0 max-h-80 lg:max-h-none">
-        {/* Incidents List */}
-        <div className="flex-1 min-h-0 flex flex-col border-b border-[#222631]">
-          <div className="px-4 py-2.5 border-b border-[#222631] flex items-center justify-between">
-            <h2 className="text-xs font-medium uppercase tracking-wider text-[#8b93a7]">
-              All Incidents
-            </h2>
-            <span className="font-mono-tech text-xs text-[#565e70]">
-              {incidents.length}
-            </span>
-          </div>
-
-          <div className="flex-1 overflow-y-auto divide-y divide-[#222631]">
-            {incidents.length === 0 ? (
-              <div className="p-4 text-xs text-[#565e70]">
-                Waiting for correlated honeypot incidents...
+    <main className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-5">
+      {section === 'overview' && (
+        <>
+          {/* Compact 4-Metric Hairline Strip */}
+          <section
+            className="border rounded-md grid grid-cols-2 lg:grid-cols-4 divide-x divide-y lg:divide-y-0 overflow-hidden"
+            style={{
+              backgroundColor: 'var(--hmg-surface)',
+              borderColor: 'var(--hmg-border)',
+            }}
+          >
+            <div className="p-3.5 space-y-1">
+              <div className="text-[11px]" style={{ color: 'var(--hmg-text-muted)' }}>
+                High-Risk Incidents
               </div>
-            ) : (
-              incidents.map((inc) => {
-                const selected = inc.id === selectedIncidentId
-                const meta = getStatusMeta(inc.status)
-                const tier = getRiskTierMeta(inc.risk_tier)
-                const risk = getRiskAccent(inc.risk_score ?? 0)
-                const protocols = deriveProtocolTags(inc)
-
-                return (
-                  <button
-                    key={inc.id}
-                    type="button"
-                    onClick={() => onSelectIncident(inc.id)}
-                    className={`w-full text-left px-4 py-3 transition-colors space-y-1.5 ${
-                      selected
-                        ? 'bg-[#171a21] border-l-2 border-l-[#edf0f5]'
-                        : 'hover:bg-[#171a21] border-l-2 border-l-transparent'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className={`w-2 h-2 rounded-full shrink-0 ${meta.dotClass}`} />
-                        <span className="font-mono-tech text-xs font-medium text-[#edf0f5] truncate">
-                          {inc.source_ip}
-                        </span>
-                      </div>
-                      <span
-                        className={`font-mono-tech text-[11px] font-medium px-1.5 py-0.5 rounded ${risk.badge}`}
-                      >
-                        {inc.risk_score ?? 0}
-                      </span>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-1">
-                        <span
-                          className={`font-mono-tech text-[10px] px-1.5 py-0.5 rounded ${tier.pillClass}`}
-                        >
-                          {tier.label}
-                        </span>
-                        {protocols.map((proto) => (
-                          <span
-                            key={proto}
-                            className="font-mono-tech text-[10px] text-[#8b93a7] bg-[#090a0d] border border-[#222631] rounded px-1.5 py-0.5"
-                          >
-                            {proto}
-                          </span>
-                        ))}
-                      </div>
-                      <span className="font-mono-tech text-[10px] text-[#565e70]">
-                        #{inc.id}
-                      </span>
-                    </div>
-                  </button>
-                )
-              })
-            )}
-          </div>
-        </div>
-
-        {/* Discovered Devices */}
-        <div className="h-56 shrink-0 flex flex-col">
-          <div className="px-4 py-2.5 border-b border-[#222631] flex items-center justify-between">
-            <h2 className="text-xs font-medium uppercase tracking-wider text-[#8b93a7]">
-              Discovered Devices
-            </h2>
-            <span className="font-mono-tech text-xs text-[#565e70]">
-              {devices.length}
-            </span>
-          </div>
-
-          <div className="flex-1 overflow-y-auto divide-y divide-[#222631]">
-            {devices.length === 0 ? (
-              <div className="p-4 text-xs text-[#565e70]">
-                No LAN devices observed yet.
+              <div className="text-lg font-semibold" style={{ color: 'var(--hmg-danger)' }}>
+                <SlidingNumber value={highCount} />
               </div>
-            ) : (
-              devices.map((dev) => {
-                const isQuarantined =
-                  dev.status === 'quarantined' ||
-                  dev.quarantine_status === 'auto_quarantined' ||
-                  dev.quarantine_status === 'quarantined'
-                return (
-                  <div
-                    key={dev.id}
-                    className="px-4 py-2 flex items-center justify-between gap-2 text-xs"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span
-                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                            isQuarantined ? 'bg-[#ef4444]' : 'bg-[#22c55e]'
-                          }`}
-                        />
-                        <span className="text-[#edf0f5] truncate text-[12px]">
-                          {dev.friendly_name || dev.ip_address}
-                        </span>
-                      </div>
-                      <div className="font-mono-tech text-[10px] text-[#565e70] pl-3">
-                        {dev.ip_address} · {dev.event_count} ev
-                      </div>
-                    </div>
+            </div>
+            <div className="p-3.5 space-y-1" style={{ borderColor: 'var(--hmg-border)' }}>
+              <div className="text-[11px]" style={{ color: 'var(--hmg-text-muted)' }}>
+                Pending Review
+              </div>
+              <div className="text-lg font-semibold" style={{ color: 'var(--hmg-warn)' }}>
+                <SlidingNumber value={mediumCount} />
+              </div>
+            </div>
+            <div className="p-3.5 space-y-1" style={{ borderColor: 'var(--hmg-border)' }}>
+              <div className="text-[11px]" style={{ color: 'var(--hmg-text-muted)' }}>
+                Active Kernel Drops
+              </div>
+              <div className="text-lg font-semibold">
+                <SlidingNumber value={blockedCount} />
+              </div>
+            </div>
+            <div className="p-3.5 space-y-1" style={{ borderColor: 'var(--hmg-border)' }}>
+              <div className="text-[11px]" style={{ color: 'var(--hmg-text-muted)' }}>
+                Discovered Devices
+              </div>
+              <div className="text-lg font-semibold">
+                <SlidingNumber value={devices.length} />
+              </div>
+            </div>
+          </section>
 
-                    <span
-                      className={`font-mono-tech text-[10px] px-1.5 py-0.5 rounded shrink-0 ${
-                        isQuarantined
-                          ? 'text-[#ef4444] bg-[rgba(239,68,68,0.10)] border border-[rgba(239,68,68,0.28)]'
-                          : 'text-[#22c55e] bg-[rgba(34,197,94,0.10)] border border-[rgba(34,197,94,0.28)]'
-                      }`}
-                    >
-                      {isQuarantined ? 'BLOCKED' : 'ALLOW'}
-                    </span>
-                  </div>
-                )
-              })
-            )}
-          </div>
-        </div>
-      </aside>
+          <TopologyView
+            devices={devices}
+            incidents={incidents}
+            firewallRules={firewallState?.elements || firewallState?.rules || []}
+            mode="analyst"
+            selectedIp={selectedIp}
+            selectedProtocol={selectedProtocol}
+            replayState={replayState}
+            onReplayStateChange={setReplayState}
+            onSelectIp={setSelectedIp}
+            onSelectProtocol={setSelectedProtocol}
+            onClearFilters={() => {
+              setSelectedIp(null)
+              setSelectedProtocol(null)
+            }}
+            onReleaseIp={onReleaseDevice}
+          />
 
-      {/* Main Workspace */}
-      <section className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5 min-w-0">
-        {/* Controls Bar */}
-        <div className="bg-[#101217] border border-[#222631] rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <span className="text-xs font-medium text-[#8b93a7]">
-              Auto-Block High Risk
-            </span>
+          <IncidentsTable
+            incidents={filteredIncidents}
+            selectedId={inspectorOpen ? selectedIncidentDetail?.id : null}
+            onSelect={onOpenInspector}
+          />
+        </>
+      )}
+
+      {section === 'incidents' && (
+        <IncidentsTable
+          incidents={incidents}
+          selectedId={inspectorOpen ? selectedIncidentDetail?.id : null}
+          onSelect={onOpenInspector}
+        />
+      )}
+
+      {section === 'firewall' && (
+        <FirewallPanel
+          firewallState={firewallState}
+          loading={firewallLoading}
+          busyAction={busyAction}
+          onRefresh={onRefreshFirewall}
+          onReleaseIp={onReleaseDevice}
+        />
+      )}
+
+      {section === 'audit' && (
+        <AuditPanel
+          entries={auditEntries}
+          verifyResult={auditVerifyResult}
+          verifying={verifyingAudit}
+          onVerify={onVerifyAudit}
+        />
+      )}
+
+      {section === 'settings' && (
+        <section
+          className="max-w-2xl border rounded-md divide-y overflow-hidden"
+          style={{
+            backgroundColor: 'var(--hmg-surface)',
+            borderColor: 'var(--hmg-border)',
+          }}
+        >
+          <div className="p-4 flex items-center justify-between gap-4">
+            <div className="space-y-0.5">
+              <h3 className="text-sm font-semibold">Auto-Block High Risk</h3>
+              <p className="text-xs" style={{ color: 'var(--hmg-text-secondary)' }}>
+                Automatically add devices scoring 70+ to the kernel{' '}
+                <code className="font-mono-tech">quarantined_ips</code> set.
+              </p>
+            </div>
             <button
               type="button"
               role="switch"
               aria-checked={autoBlockEnabled}
-              aria-label="Auto-Block High Risk"
+              aria-label="Toggle Auto-Block High Risk"
               disabled={togglingAutoBlock}
               onClick={() => onToggleAutoBlock(!autoBlockEnabled)}
-              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-sm border transition-colors focus:outline-none ${
-                autoBlockEnabled
-                  ? 'bg-[rgba(34,197,94,0.16)] border-[rgba(34,197,94,0.45)]'
-                  : 'bg-[#090a0d] border-[#222631]'
-              } ${togglingAutoBlock ? 'opacity-60' : ''}`}
-            >
-              <span
-                className={`inline-block h-3.5 w-3.5 rounded-[2px] transition-transform ${
-                  autoBlockEnabled
-                    ? 'translate-x-[18px] bg-[#22c55e]'
-                    : 'translate-x-[2px] bg-[#565e70]'
-                }`}
-              />
-            </button>
-            <span
-              className={`font-mono-tech text-[11px] ${
-                autoBlockEnabled ? 'text-[#22c55e]' : 'text-[#565e70]'
-              }`}
+              className="px-3 py-1.5 rounded border text-xs font-mono-tech font-medium disabled:opacity-50"
+              style={{
+                borderColor: autoBlockEnabled
+                  ? 'var(--hmg-safe)'
+                  : 'var(--hmg-border-strong)',
+                color: autoBlockEnabled
+                  ? 'var(--hmg-safe)'
+                  : 'var(--hmg-text-secondary)',
+                backgroundColor: 'var(--hmg-well)',
+              }}
             >
               {autoBlockEnabled ? 'ENABLED' : 'MANUAL'}
-            </span>
+            </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 font-mono-tech text-[11px]">
-            <span
-              className={`px-2 py-0.5 rounded border ${
-                alertsConfigured.webhook
-                  ? 'text-[#22c55e] bg-[rgba(34,197,94,0.10)] border-[rgba(34,197,94,0.28)]'
-                  : 'text-[#565e70] bg-[#090a0d] border-[#222631]'
-              }`}
-            >
-              Webhook: {alertsConfigured.webhook ? 'ON' : 'OFF'}
-            </span>
-            <span
-              className={`px-2 py-0.5 rounded border ${
-                alertsConfigured.telegram
-                  ? 'text-[#22c55e] bg-[rgba(34,197,94,0.10)] border-[rgba(34,197,94,0.28)]'
-                  : 'text-[#565e70] bg-[#090a0d] border-[#222631]'
-              }`}
-            >
-              Telegram: {alertsConfigured.telegram ? 'ON' : 'OFF'}
-            </span>
-          </div>
-        </div>
-
-        {/* Live 2-Zone Microsegmentation Topology */}
-        <TopologyMap
-          devices={devices}
-          firewallRules={firewallState?.elements || firewallState?.rules || []}
-        />
-
-        {activeIncident ? (
-          <>
-            {/* Attacker Dossier Header */}
-            <div className="bg-[#101217] border border-[#222631] rounded-lg p-4 sm:p-5 space-y-4">
-              <div className="flex flex-wrap items-start justify-between gap-4">
-                <div className="space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono-tech text-lg font-semibold text-[#edf0f5]">
-                      {activeIncident.source_ip}
-                    </span>
-                    <span className="text-xs text-[#8b93a7]">
-                      {activeIncident.friendly_name}
-                    </span>
-                    <AnimatePresence mode="wait" initial={false}>
-                      <motion.span
-                        key={activeIncident.status}
-                        initial={{ opacity: 0, scale: 0.96 }}
-                        animate={{ opacity: 1, scale: 1 }}
-                        exit={{ opacity: 0, scale: 0.96 }}
-                        transition={{ duration: 0.16, ease: 'easeOut' }}
-                        className={`font-mono-tech text-[11px] font-medium px-2 py-0.5 rounded ${activeMeta.pillClass}`}
-                      >
-                        {activeMeta.socLabel}
-                      </motion.span>
-                    </AnimatePresence>
-                    <span
-                      className={`font-mono-tech text-[11px] font-medium px-2 py-0.5 rounded ${activeTier.pillClass}`}
-                    >
-                      {activeTier.label}
-                    </span>
-                  </div>
-                  <div className="font-mono-tech text-xs text-[#565e70] flex flex-wrap gap-x-4 gap-y-1">
-                    <span>INC-{activeIncident.id}</span>
-                    <span>First: {formatUtcTime(activeIncident.first_seen)}</span>
-                    <span>Last: {formatUtcTime(activeIncident.last_seen)}</span>
-                    <span>Events: {activeIncident.event_count}</span>
-                  </div>
-                </div>
-
-                {/* Actions + Exports */}
-                <div className="flex flex-wrap items-center gap-2">
-                  {(activeIncident.status === 'pending_approval' ||
-                    activeIncident.status === 'released' ||
-                    activeIncident.status === 'dismissed') && (
-                    <motion.button
-                      type="button"
-                      whileTap={{ scale: 0.985 }}
-                      disabled={busyAction === `block:${activeIncident.source_ip}`}
-                      onClick={() => onBlockDevice(activeIncident.source_ip)}
-                      className="px-3 py-1.5 text-xs font-medium rounded bg-[#edf0f5] text-[#090a0d] hover:bg-white transition-colors disabled:opacity-50"
-                    >
-                      Block Device
-                    </motion.button>
-                  )}
-
-                  {(activeIncident.status === 'auto_quarantined' ||
-                    activeIncident.status === 'quarantined') && (
-                    <motion.button
-                      type="button"
-                      whileTap={{ scale: 0.985 }}
-                      disabled={busyAction === `release:${activeIncident.source_ip}`}
-                      onClick={() => onReleaseDevice(activeIncident.source_ip)}
-                      className="px-3 py-1.5 text-xs font-medium rounded border border-[#222631] bg-[#090a0d] text-[#edf0f5] hover:bg-[#171a21] transition-colors disabled:opacity-50"
-                    >
-                      Unblock / Undo
-                    </motion.button>
-                  )}
-
-                  {activeIncident.status === 'pending_approval' && (
-                    <motion.button
-                      type="button"
-                      whileTap={{ scale: 0.985 }}
-                      disabled={busyAction === `dismiss:${activeIncident.id}`}
-                      onClick={() => onDismissIncident(activeIncident.id)}
-                      className="px-2.5 py-1.5 text-xs font-medium rounded border border-[#222631] text-[#8b93a7] hover:text-[#edf0f5] hover:bg-[#171a21] transition-colors disabled:opacity-50"
-                    >
-                      Dismiss
-                    </motion.button>
-                  )}
-                </div>
-              </div>
-
-              {/* Risk Score Bar */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-[#8b93a7]">Risk Score</span>
-                  <span className={`font-mono-tech font-semibold ${activeRisk.text}`}>
-                    {activeIncident.risk_score ?? 0} / 100
-                  </span>
-                </div>
-                <div className="h-1.5 w-full bg-[#090a0d] border border-[#222631] rounded-sm overflow-hidden">
-                  <div
-                    className={`h-full transition-all duration-300 ${activeRisk.bar}`}
-                    style={{
-                      width: `${Math.min(100, Math.max(0, activeIncident.risk_score ?? 0))}%`,
-                    }}
-                  />
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#222631]">
-                <p className="text-sm text-[#edf0f5] leading-relaxed flex-1 min-w-[240px]">
-                  {activeIncident.owner_summary || activeIncident.reason}
-                </p>
-
-                {/* Threat-Intel Exports */}
-                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                  {[
-                    { format: 'stix', label: 'STIX 2.1' },
-                    { format: 'blocklist', label: 'Blocklist' },
-                    { format: 'brief', label: 'Brief (.html)' },
-                  ].map(({ format, label }) => (
-                    <motion.button
-                      key={format}
-                      type="button"
-                      whileTap={{ scale: 0.985 }}
-                      disabled={busyAction === `export:${activeIncident.id}:${format}`}
-                      onClick={() => onExportIncident(activeIncident.id, format)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-mono-tech rounded border border-[#222631] bg-[#090a0d] text-[#8b93a7] hover:text-[#edf0f5] hover:bg-[#171a21] transition-colors disabled:opacity-50"
-                    >
-                      <Download className="w-3 h-3" strokeWidth={1.75} />
-                      <span>{label}</span>
-                    </motion.button>
-                  ))}
-                </div>
-              </div>
+          <div
+            className="p-4 space-y-2 border-t"
+            style={{ borderColor: 'var(--hmg-border)' }}
+          >
+            <h3 className="text-sm font-semibold">Outbound Alert Channels</h3>
+            <p className="text-xs" style={{ color: 'var(--hmg-text-secondary)' }}>
+              Notification-only status read from server environment variables. Secrets are never exposed to the browser.
+            </p>
+            <div className="flex flex-wrap gap-2 pt-1 font-mono-tech text-[11px]">
+              <span
+                className="px-2.5 py-1 rounded border"
+                style={{
+                  borderColor: alertsConfigured.webhook
+                    ? 'var(--hmg-safe)'
+                    : 'var(--hmg-border)',
+                  color: alertsConfigured.webhook
+                    ? 'var(--hmg-safe)'
+                    : 'var(--hmg-text-muted)',
+                  backgroundColor: 'var(--hmg-well)',
+                }}
+              >
+                Webhook: {alertsConfigured.webhook ? 'CONFIGURED' : 'DISABLED'}
+              </span>
+              <span
+                className="px-2.5 py-1 rounded border"
+                style={{
+                  borderColor: alertsConfigured.telegram
+                    ? 'var(--hmg-safe)'
+                    : 'var(--hmg-border)',
+                  color: alertsConfigured.telegram
+                    ? 'var(--hmg-safe)'
+                    : 'var(--hmg-text-muted)',
+                  backgroundColor: 'var(--hmg-well)',
+                }}
+              >
+                Telegram: {alertsConfigured.telegram ? 'CONFIGURED' : 'DISABLED'}
+              </span>
             </div>
-
-            {/* Risk Breakdown & Extracted IOCs */}
-            <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
-              <section className="bg-[#101217] border border-[#222631] rounded-lg overflow-hidden">
-                <div className="px-4 py-2.5 border-b border-[#222631] flex items-center justify-between">
-                  <h3 className="text-xs font-medium uppercase tracking-wider text-[#8b93a7]">
-                    Risk Breakdown &amp; MITRE ATT&amp;CK v20.1
-                  </h3>
-                  <span className="font-mono-tech text-xs text-[#565e70]">
-                    {(activeIncident.risk_breakdown || []).length} rules
-                  </span>
-                </div>
-
-                <div className="p-4 space-y-2">
-                  {(activeIncident.risk_breakdown || []).length === 0 ? (
-                    <p className="text-xs text-[#565e70]">No scoring rules triggered.</p>
-                  ) : (
-                    activeIncident.risk_breakdown.map((rule) => (
-                      <div
-                        key={rule.rule_id}
-                        className="bg-[#090a0d] border border-[#222631] rounded p-3 flex items-start justify-between gap-3"
-                      >
-                        <div className="space-y-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-mono-tech text-xs text-[#edf0f5]">
-                              {rule.rule_id}
-                            </span>
-                            <span className="font-mono-tech text-[11px] text-[#f59e0b] bg-[rgba(245,158,11,0.10)] border border-[rgba(245,158,11,0.28)] rounded px-1.5 py-0.5">
-                              {rule.mitre_id}
-                            </span>
-                            {rule.mitre_tactic && (
-                              <span className="font-mono-tech text-[10px] text-[#565e70]">
-                                {rule.mitre_tactic}
-                              </span>
-                            )}
-                          </div>
-                          <p className="text-xs text-[#8b93a7]">{rule.reason}</p>
-                          <p className="text-[11px] text-[#565e70]">{rule.mitre_name}</p>
-                        </div>
-                        <span className="font-mono-tech text-xs font-semibold text-[#ef4444] shrink-0">
-                          +{rule.points}
-                        </span>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </section>
-
-              <section className="bg-[#101217] border border-[#222631] rounded-lg overflow-hidden">
-                <div className="px-4 py-2.5 border-b border-[#222631]">
-                  <h3 className="text-xs font-medium uppercase tracking-wider text-[#8b93a7]">
-                    Extracted Indicators (IOCs)
-                  </h3>
-                </div>
-
-                <div className="divide-y divide-[#222631]">
-                  {IOC_FIELDS.map(({ key, label }) => {
-                    const values = activeIncident.iocs?.[key] || []
-                    return (
-                      <div
-                        key={key}
-                        className="px-4 py-2.5 flex items-start justify-between gap-4 text-xs"
-                      >
-                        <span className="text-[#8b93a7] shrink-0 w-28">{label}</span>
-                        <div className="flex flex-wrap justify-end gap-1.5 min-w-0">
-                          {values.length === 0 ? (
-                            <span className="font-mono-tech text-[#565e70]">—</span>
-                          ) : (
-                            values.map((val) => (
-                              <span
-                                key={val}
-                                className="font-mono-tech text-[11px] text-[#edf0f5] bg-[#090a0d] border border-[#222631] rounded px-1.5 py-0.5 break-all"
-                              >
-                                {val}
-                              </span>
-                            ))
-                          )}
-                        </div>
-                      </div>
-                    )
-                  })}
-                </div>
-              </section>
-            </div>
-
-            {/* Session Replay */}
-            <SessionReplay
-              timeline={activeIncident.timeline || []}
-              loading={detailLoading}
-            />
-          </>
-        ) : (
-          <div className="bg-[#101217] border border-[#222631] rounded-lg p-6 text-sm text-[#8b93a7]">
-            Select an incident from the left sidebar to inspect its risk breakdown,
-            MITRE ATT&amp;CK v20.1 tags, extracted IOCs, and session replay.
           </div>
-        )}
+        </section>
+      )}
 
-        {/* Firewall & Audit Panels */}
-        <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
-          <FirewallPanel
-            firewallState={firewallState}
-            loading={firewallLoading}
-            busyAction={busyAction}
-            onRefresh={onRefreshFirewall}
-            onReleaseIp={onReleaseDevice}
-          />
-          <AuditPanel
-            entries={auditEntries}
-            verifyResult={auditVerifyResult}
-            verifying={verifyingAudit}
-            onVerify={onVerifyAudit}
-          />
-        </div>
-      </section>
+      {/* Slide-Over Incident Inspector */}
+      <IncidentInspector
+        incident={inspectorOpen ? selectedIncidentDetail : null}
+        loading={detailLoading}
+        busyAction={busyAction}
+        onClose={onCloseInspector}
+        onBlockDevice={onBlockDevice}
+        onReleaseDevice={onReleaseDevice}
+        onDismissIncident={onDismissIncident}
+        onExportIncident={onExportIncident}
+        onReplayStateChange={setReplayState}
+      />
     </main>
   )
 }

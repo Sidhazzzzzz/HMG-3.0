@@ -29,7 +29,7 @@ from backend.containment import (
 )
 from backend.db import init_db, verify_audit_chain
 from backend.devices import lookup_mac_address, resolve_friendly_name
-from backend.main import app
+from backend.main import app, reset_login_rate_limiter
 
 
 INGEST_HEADERS = {"X-HMG-Ingest-Key": DEFAULT_INGEST_KEY}
@@ -50,10 +50,12 @@ def api_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setenv("HMG_NFT_DRY_RUN", "1")
     monkeypatch.setenv("HMG_AUTH_DISABLED", "false")
     reset_dry_run_rules()
+    reset_login_rate_limiter()
     init_db()
     with TestClient(app) as client:
         yield client
     reset_dry_run_rules()
+    reset_login_rate_limiter()
 
 
 def test_auth_and_rbac_enforcement(api_client: TestClient) -> None:
@@ -887,5 +889,38 @@ def test_alerts_skip_noise_fire_on_medium_high_and_handle_errors(
     monkeypatch.setattr(alerts.httpx, "AsyncClient", FailingClient)
     res_fail = asyncio.run(alerts.send_incident_alert(high_inc))
     assert res_fail == {"webhook": False, "telegram": False}
+
+
+def test_security_headers_and_login_rate_limit(api_client: TestClient) -> None:
+    health = api_client.get("/api/health")
+    assert health.status_code == 200
+    assert health.headers["x-content-type-options"] == "nosniff"
+    assert health.headers["x-frame-options"] == "DENY"
+    assert health.headers["referrer-policy"] == "no-referrer"
+    assert (
+        health.headers["permissions-policy"]
+        == "camera=(), microphone=(), geolocation=()"
+    )
+
+    # Successful logins must NOT count toward the failure limit
+    for _ in range(3):
+        ok_resp = api_client.post("/api/auth/login", json={"pin": "1234"})
+        assert ok_resp.status_code == 200
+
+    # First 5 failed logins return 401
+    for _ in range(5):
+        fail_resp = api_client.post("/api/auth/login", json={"pin": "9999"})
+        assert fail_resp.status_code == 401
+        assert fail_resp.headers["x-content-type-options"] == "nosniff"
+        assert fail_resp.headers["x-frame-options"] == "DENY"
+
+    # 6th attempt within 60s returns 429
+    blocked = api_client.post("/api/auth/login", json={"pin": "1234"})
+    assert blocked.status_code == 429
+    assert (
+        blocked.json()["detail"]
+        == "Too many failed login attempts. Try again in 60 seconds."
+    )
+
 
 

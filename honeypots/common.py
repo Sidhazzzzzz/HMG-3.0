@@ -35,9 +35,29 @@ def get_backend_url() -> str:
     return os.environ.get("HMG_BACKEND_URL", DEFAULT_BACKEND_URL)
 
 
+def is_dev_defaults_allowed() -> bool:
+    return os.environ.get("HMG_ALLOW_DEV_DEFAULTS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
 def get_ingest_key() -> str:
     """Resolve shared internal header key for event ingestion."""
     return os.environ.get("HMG_INGEST_KEY", DEFAULT_INGEST_KEY)
+
+
+def validate_ingest_key_config() -> None:
+    """Refuse honeypot runner startup with missing/default ingest key unless opted in."""
+    if is_dev_defaults_allowed():
+        return
+    configured = os.environ.get("HMG_INGEST_KEY", "")
+    if not configured or configured == DEFAULT_INGEST_KEY:
+        raise RuntimeError(
+            "Refusing to start honeypots with missing or default HMG_INGEST_KEY. "
+            "Set a strong HMG_INGEST_KEY or HMG_ALLOW_DEV_DEFAULTS=1 for local dev/tests."
+        )
 
 
 async def emit_event(

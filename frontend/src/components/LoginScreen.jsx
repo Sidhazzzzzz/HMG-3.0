@@ -21,14 +21,14 @@ export default function LoginScreen({ onAuthenticated }) {
 
   useEffect(() => {
     const target = tab === 'owner' ? pinInputRef.current : usernameInputRef.current
-    if (target) {
-      target.focus()
-    }
+    if (target) target.focus()
   }, [tab])
 
   function handleTabSwitch(nextTab) {
     if (nextTab === tab) return
     setTab(nextTab)
+    setShowPin(false)
+    setShowPassword(false)
     setError(null)
   }
 
@@ -42,6 +42,8 @@ export default function LoginScreen({ onAuthenticated }) {
   async function handleSubmit(event) {
     event.preventDefault()
     if (submitting) return
+    setShowPin(false)
+    setShowPassword(false)
     setError(null)
     setSubmitting(true)
 
@@ -64,46 +66,69 @@ export default function LoginScreen({ onAuthenticated }) {
   }
 
   return (
-    <div className="min-h-screen bg-[#090a0d] text-[#edf0f5] flex items-center justify-center px-4 py-10 font-sans-ui">
+    <div
+      className="min-h-screen flex items-center justify-center px-4 py-10 font-sans-ui"
+      style={{
+        backgroundColor: 'var(--hmg-canvas)',
+        color: 'var(--hmg-text-primary)',
+      }}
+    >
       <motion.div
         key={shakeCount}
         initial={shakeCount > 0 ? { x: 0 } : { opacity: 0, y: 8 }}
         animate={
-          shakeCount > 0
-            ? { x: [0, -6, 6, -4, 4, 0] }
-            : { opacity: 1, y: 0 }
+          shakeCount > 0 ? { x: [0, -6, 6, -4, 4, 0] } : { opacity: 1, y: 0 }
         }
         transition={
           shakeCount > 0
             ? { duration: 0.24, ease: 'easeOut' }
-            : { duration: 0.2, ease: 'easeOut' }
+            : { duration: 0.18, ease: 'easeOut' }
         }
-        className="w-full max-w-sm bg-[#101217] border border-[#222631] border-t-[#343b4c] rounded-lg overflow-hidden"
+        className="w-full max-w-sm rounded-md overflow-hidden border"
+        style={{
+          backgroundColor: 'var(--hmg-surface)',
+          borderColor: 'var(--hmg-border)',
+        }}
       >
         {/* Header */}
-        <div className="px-6 pt-6 pb-4 border-b border-[#222631] flex items-center justify-between">
+        <div
+          className="px-6 pt-5 pb-4 border-b flex items-center justify-between"
+          style={{ borderColor: 'var(--hmg-border)' }}
+        >
           <div className="flex items-center gap-2">
-            <span className="text-base font-semibold tracking-tight text-[#edf0f5]">
-              HMG
-            </span>
-            <span className="font-mono-tech text-[11px] text-[#8b93a7] bg-[#090a0d] border border-[#222631] rounded px-1.5 py-0.5 leading-none">
+            <span className="text-sm font-semibold tracking-tight">HMG</span>
+            <span
+              className="font-mono-tech text-[10px] px-1.5 py-0.5 rounded border leading-none"
+              style={{
+                backgroundColor: 'var(--hmg-well)',
+                borderColor: 'var(--hmg-border)',
+                color: 'var(--hmg-text-secondary)',
+              }}
+            >
               v3.0
             </span>
           </div>
-          <span className="inline-flex items-center gap-1.5 font-mono-tech text-[11px] text-[#22c55e]">
+          <span
+            className="inline-flex items-center gap-1.5 font-mono-tech text-[11px]"
+            style={{ color: 'var(--hmg-safe)' }}
+          >
             <ShieldCheck className="w-3.5 h-3.5" strokeWidth={1.75} />
-            Control Plane
+            Local Gateway
           </span>
         </div>
 
-        {/* Role Tabs with shared-element sliding indicator */}
+        {/* Role Tabs */}
         <div
           role="tablist"
           aria-label="Sign in role"
-          className="p-1.5 bg-[#090a0d] border-b border-[#222631] grid grid-cols-2 gap-1"
+          className="p-1.5 border-b grid grid-cols-2 gap-1"
+          style={{
+            backgroundColor: 'var(--hmg-well)',
+            borderColor: 'var(--hmg-border)',
+          }}
         >
           {[
-            { id: 'owner', label: 'Clinic Owner (PIN)' },
+            { id: 'owner', label: 'Clinic Owner' },
             { id: 'analyst', label: 'SOC Analyst' },
           ].map((item) => {
             const active = tab === item.id
@@ -114,15 +139,22 @@ export default function LoginScreen({ onAuthenticated }) {
                 role="tab"
                 aria-selected={active}
                 onClick={() => handleTabSwitch(item.id)}
-                className={`relative px-3 py-1.5 text-xs font-medium rounded transition-colors ${
-                  active ? 'text-[#edf0f5]' : 'text-[#8b93a7] hover:text-[#edf0f5]'
-                }`}
+                className="relative px-3 py-1.5 text-xs font-medium rounded transition-colors"
+                style={{
+                  color: active
+                    ? 'var(--hmg-text-primary)'
+                    : 'var(--hmg-text-secondary)',
+                }}
               >
                 {active && (
                   <motion.span
                     layoutId="login-role-tab"
                     transition={TAB_SPRING}
-                    className="absolute inset-0 rounded bg-[#171a21] border border-[#222631]"
+                    className="absolute inset-0 rounded border"
+                    style={{
+                      backgroundColor: 'var(--hmg-surface)',
+                      borderColor: 'var(--hmg-border-strong)',
+                    }}
                   />
                 )}
                 <span className="relative z-10">{item.label}</span>
@@ -131,7 +163,7 @@ export default function LoginScreen({ onAuthenticated }) {
           })}
         </div>
 
-        {/* Animated Form Body */}
+        {/* Form */}
         <form onSubmit={handleSubmit} className="p-6 space-y-4">
           <AnimatePresence mode="wait" initial={false}>
             {tab === 'owner' ? (
@@ -145,7 +177,8 @@ export default function LoginScreen({ onAuthenticated }) {
               >
                 <label
                   htmlFor="owner-pin"
-                  className="block text-xs font-medium text-[#8b93a7]"
+                  className="block text-xs font-medium"
+                  style={{ color: 'var(--hmg-text-secondary)' }}
                 >
                   Staff PIN
                 </label>
@@ -156,18 +189,25 @@ export default function LoginScreen({ onAuthenticated }) {
                     type={showPin ? 'text' : 'password'}
                     inputMode="numeric"
                     autoComplete="current-password"
-                    placeholder="Enter 4-digit PIN"
+                    spellCheck={false}
+                    placeholder="Enter staff PIN"
                     value={pin}
                     onChange={handleFieldChange(setPin)}
                     required
-                    className="w-full h-10 font-mono-tech text-sm tracking-widest bg-[#090a0d] border border-[#222631] rounded pl-3 pr-11 text-[#edf0f5] placeholder:text-[#565e70] placeholder:tracking-normal focus:outline-none focus:border-[#8b93a7] transition-colors"
+                    className="w-full h-10 font-mono-tech text-sm tracking-widest rounded border pl-3 pr-11"
+                    style={{
+                      backgroundColor: 'var(--hmg-well)',
+                      borderColor: 'var(--hmg-border)',
+                      color: 'var(--hmg-text-primary)',
+                    }}
                   />
                   <button
                     type="button"
                     tabIndex={-1}
                     aria-label={showPin ? 'Hide PIN' : 'Show PIN'}
                     onClick={() => setShowPin((prev) => !prev)}
-                    className="h-10 w-10 flex items-center justify-center absolute right-0 top-0 text-[#8b93a7] hover:text-[#edf0f5] transition-colors"
+                    className="h-10 w-10 flex items-center justify-center absolute right-0 top-0"
+                    style={{ color: 'var(--hmg-text-secondary)' }}
                   >
                     {showPin ? (
                       <EyeOff className="w-4 h-4" strokeWidth={1.75} />
@@ -176,9 +216,6 @@ export default function LoginScreen({ onAuthenticated }) {
                     )}
                   </button>
                 </div>
-                <p className="text-[11px] text-[#565e70]">
-                  Plain-English incident view with 1-click Block / Undo controls.
-                </p>
               </motion.div>
             ) : (
               <motion.div
@@ -192,7 +229,8 @@ export default function LoginScreen({ onAuthenticated }) {
                 <div className="space-y-1.5">
                   <label
                     htmlFor="analyst-user"
-                    className="block text-xs font-medium text-[#8b93a7]"
+                    className="block text-xs font-medium"
+                    style={{ color: 'var(--hmg-text-secondary)' }}
                   >
                     Username
                   </label>
@@ -201,18 +239,25 @@ export default function LoginScreen({ onAuthenticated }) {
                     id="analyst-user"
                     type="text"
                     autoComplete="username"
-                    placeholder="analyst"
+                    spellCheck={false}
+                    placeholder="Enter username"
                     value={username}
                     onChange={handleFieldChange(setUsername)}
                     required
-                    className="w-full h-10 font-mono-tech text-sm bg-[#090a0d] border border-[#222631] rounded px-3 text-[#edf0f5] placeholder:text-[#565e70] focus:outline-none focus:border-[#8b93a7] transition-colors"
+                    className="w-full h-10 font-mono-tech text-sm rounded border px-3"
+                    style={{
+                      backgroundColor: 'var(--hmg-well)',
+                      borderColor: 'var(--hmg-border)',
+                      color: 'var(--hmg-text-primary)',
+                    }}
                   />
                 </div>
 
                 <div className="space-y-1.5">
                   <label
                     htmlFor="analyst-pass"
-                    className="block text-xs font-medium text-[#8b93a7]"
+                    className="block text-xs font-medium"
+                    style={{ color: 'var(--hmg-text-secondary)' }}
                   >
                     Password
                   </label>
@@ -221,18 +266,25 @@ export default function LoginScreen({ onAuthenticated }) {
                       id="analyst-pass"
                       type={showPassword ? 'text' : 'password'}
                       autoComplete="current-password"
+                      spellCheck={false}
                       placeholder="Enter password"
                       value={password}
                       onChange={handleFieldChange(setPassword)}
                       required
-                      className="w-full h-10 font-mono-tech text-sm bg-[#090a0d] border border-[#222631] rounded pl-3 pr-11 text-[#edf0f5] placeholder:text-[#565e70] focus:outline-none focus:border-[#8b93a7] transition-colors"
+                      className="w-full h-10 font-mono-tech text-sm rounded border pl-3 pr-11"
+                      style={{
+                        backgroundColor: 'var(--hmg-well)',
+                        borderColor: 'var(--hmg-border)',
+                        color: 'var(--hmg-text-primary)',
+                      }}
                     />
                     <button
                       type="button"
                       tabIndex={-1}
                       aria-label={showPassword ? 'Hide password' : 'Show password'}
                       onClick={() => setShowPassword((prev) => !prev)}
-                      className="h-10 w-10 flex items-center justify-center absolute right-0 top-0 text-[#8b93a7] hover:text-[#edf0f5] transition-colors"
+                      className="h-10 w-10 flex items-center justify-center absolute right-0 top-0"
+                      style={{ color: 'var(--hmg-text-secondary)' }}
                     >
                       {showPassword ? (
                         <EyeOff className="w-4 h-4" strokeWidth={1.75} />
@@ -255,7 +307,12 @@ export default function LoginScreen({ onAuthenticated }) {
                 exit={{ opacity: 0, y: -4 }}
                 transition={{ duration: 0.16, ease: 'easeOut' }}
                 role="alert"
-                className="text-xs text-[#ef4444] bg-[rgba(239,68,68,0.10)] border border-[rgba(239,68,68,0.28)] rounded px-3 py-2"
+                className="text-xs rounded border px-3 py-2"
+                style={{
+                  color: 'var(--hmg-danger)',
+                  borderColor: 'var(--hmg-danger)',
+                  backgroundColor: 'var(--hmg-well)',
+                }}
               >
                 {error}
               </motion.div>
@@ -266,7 +323,11 @@ export default function LoginScreen({ onAuthenticated }) {
             type="submit"
             disabled={submitting}
             whileTap={{ scale: 0.985 }}
-            className="w-full h-10 px-3 rounded text-xs font-medium bg-[#edf0f5] text-[#090a0d] hover:bg-white transition-colors disabled:opacity-60 inline-flex items-center justify-center gap-2"
+            className="w-full h-10 px-3 rounded text-xs font-medium inline-flex items-center justify-center gap-2 disabled:opacity-60 transition-opacity"
+            style={{
+              backgroundColor: 'var(--hmg-cta-bg)',
+              color: 'var(--hmg-cta-fg)',
+            }}
           >
             {submitting && (
               <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={2} />
@@ -275,13 +336,16 @@ export default function LoginScreen({ onAuthenticated }) {
           </motion.button>
         </form>
 
-        {/* Subtle lab hint footer */}
         <div
-          className="px-6 py-2.5 bg-[#090a0d] border-t border-[#222631] flex items-center justify-between text-[10px] font-mono-tech text-[#565e70]"
-          title="Override via HMG_OWNER_PIN, HMG_ANALYST_USER, and HMG_ANALYST_PASSWORD"
+          className="px-6 py-2.5 border-t text-[10px] font-mono-tech flex items-center justify-between"
+          style={{
+            backgroundColor: 'var(--hmg-well)',
+            borderColor: 'var(--hmg-border)',
+            color: 'var(--hmg-text-muted)',
+          }}
         >
-          <span>PIN default: 1234</span>
-          <span>Analyst: analyst</span>
+          <span>DPDP Act 2023 · Local-Only</span>
+          <span>Zero Cookies</span>
         </div>
       </motion.div>
     </div>

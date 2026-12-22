@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from backend.containment import PROTECTED_SERVER_IP, quarantine_ip
+from backend.containment import PROTECTED_SERVER_IP, get_active_rules, quarantine_ip
 from backend.db import append_audit, canonical_json, get_connection
 from backend.devices import lookup_mac_address, resolve_friendly_name
 from backend.models import HoneypotEventIn, normalize_utc_iso, utc_now_iso
@@ -322,27 +322,22 @@ def build_owner_summary(
     behaviors: list[str] = []
 
     if "http_sensitive_path" in rule_ids or "http_multiple_probes" in rule_ids:
-        sample_paths = ", ".join(iocs["paths"][:3]) or "internal web portal pages"
-        behaviors.append(f"probed the clinic web portal ({sample_paths})")
+        behaviors.append("tried to open restricted clinic portal pages")
 
     if "ssh_login_attempt" in rule_ids or "ssh_post_login_recon" in rule_ids:
         if iocs["commands"]:
-            sample_cmds = ", ".join(iocs["commands"][:2])
-            behaviors.append(
-                f"logged into the decoy SSH server and ran commands ({sample_cmds})"
-            )
+            behaviors.append("tried to take remote control and run commands")
         else:
-            behaviors.append("attempted to sign in to the decoy SSH server")
+            behaviors.append("tried to sign in to remote control access")
 
     if "smb_share_probe" in rule_ids:
-        sample_shares = ", ".join(iocs["shares"][:3]) or "shared folders"
-        behaviors.append(f"searched for network file shares ({sample_shares})")
+        behaviors.append("searched for shared billing folders")
 
     if "redis_probe" in rule_ids:
         behaviors.append("probed the internal cache service")
 
     if not behaviors:
-        behaviors.append("sent suspicious traffic to a decoy service")
+        behaviors.append("sent unusual traffic to a clinic trap")
 
     if len(behaviors) == 1:
         activity_phrase = behaviors[0]
@@ -378,6 +373,39 @@ def build_owner_summary(
         second_sentence = "Activity is currently being monitored at low risk."
 
     return f"{first_sentence} {second_sentence}"
+
+
+def get_enforced_ips() -> set[str]:
+    """Return the set of IPv4 addresses currently enforced in nftables."""
+    try:
+        return {
+            str(rule["ip"])
+            for rule in get_active_rules()
+            if rule.get("ip")
+        }
+    except Exception as exc:
+        logger.warning("Failed to query live nftables enforcement state: %s", exc)
+        return set()
+
+
+def build_replay_steps(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Compute per-step cumulative risk score and triggered MITRE ATT&CK tags."""
+    steps: list[dict[str, Any]] = []
+    for idx, ev in enumerate(events):
+        prefix = events[: idx + 1]
+        cum_score, triggered = evaluate_risk(prefix)
+        steps.append(
+            {
+                "step": idx + 1,
+                "event_id": ev.get("id"),
+                "timestamp": ev.get("timestamp"),
+                "cumulative_score": cum_score,
+                "risk_tier": classify_risk_tier(cum_score),
+                "triggered_rules": [r["rule_id"] for r in triggered],
+                "mitre_tags": extract_mitre_tags(triggered),
+            }
+        )
+    return steps
 
 
 def get_auto_block_enabled(db_path: str | Path | None = None) -> bool:
@@ -417,6 +445,7 @@ def analyze_incident_events(
         "mitre_tags": mitre_tags,
         "iocs": iocs,
         "owner_summary": owner_summary,
+        "replay_steps": build_replay_steps(events),
     }
 
 
@@ -492,9 +521,13 @@ def process_event(
 
             window_rows = conn.execute(
                 """
-                SELECT * FROM events
-                WHERE source_ip = ? AND timestamp >= ? AND timestamp <= ?
-                ORDER BY timestamp ASC, id ASC
+                SELECT e.* FROM events e
+                LEFT JOIN incidents i ON e.incident_id = i.id
+                WHERE e.source_ip = ?
+                  AND e.timestamp >= ?
+                  AND e.timestamp <= ?
+                  AND (e.incident_id IS NULL OR i.status NOT IN ('released', 'dismissed'))
+                ORDER BY e.timestamp ASC, e.id ASC
                 """,
                 (event.source_ip, window_start_iso, event_ts),
             ).fetchall()
@@ -684,13 +717,15 @@ def process_event(
                 inc_row = conn2.execute(
                     "SELECT * FROM incidents WHERE id = ?", (incident_id,)
                 ).fetchone()
+                enforced_now = event.source_ip in get_enforced_ips()
                 incident_payload = {
                     "id": int(inc_row["id"]),
                     "source_ip": inc_row["source_ip"],
                     "friendly_name": friendly_name,
                     "status": inc_row["status"],
+                    "enforced": enforced_now,
                     "severity": inc_row["severity"],
-                    "reason": inc_row["reason"],
+                    "reason": owner_summary,
                     "event_count": int(inc_row["event_count"]),
                     "first_seen": inc_row["first_seen"],
                     "last_seen": inc_row["last_seen"],
@@ -702,6 +737,7 @@ def process_event(
                     "mitre_tags": mitre_tags,
                     "iocs": iocs,
                     "owner_summary": owner_summary,
+                    "replay_steps": build_replay_steps(correlated_events),
                 }
         finally:
             conn2.close()

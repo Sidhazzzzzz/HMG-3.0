@@ -4,7 +4,7 @@ export const WS_URL =
   `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws`
 
 const BACKEND_UNREACHABLE_MSG =
-  'Cannot reach HMG backend (port 8000). Start uvicorn and retry.'
+  'Unable to reach the HMG Security Shield. Check the gateway appliance or contact IT support.'
 
 function normalizeNetworkError(err) {
   if (
@@ -59,7 +59,12 @@ function handleUnauthorized() {
 }
 
 async function request(path, options = {}) {
-  const { skipAuth = false, headers = {}, ...rest } = options
+  const {
+    skipAuth = false,
+    ignoreUnauthorized = false,
+    headers = {},
+    ...rest
+  } = options
   let response
   try {
     response = await fetch(`${API_BASE}${path}`, {
@@ -74,7 +79,7 @@ async function request(path, options = {}) {
     throw normalizeNetworkError(err)
   }
 
-  if (response.status === 401 && !skipAuth) {
+  if (response.status === 401 && !skipAuth && !ignoreUnauthorized) {
     handleUnauthorized()
     throw new Error('Session expired. Please sign in again.')
   }
@@ -168,6 +173,22 @@ export function fetchAuditLog(limit = 200) {
 
 export function verifyAuditChain() {
   return request('/api/audit/verify')
+}
+
+export function fetchProtection() {
+  return request('/api/protection')
+}
+
+export function updateProtection(autoBlock, pin = null) {
+  const body = { auto_block: autoBlock }
+  if (pin !== null && pin !== '') {
+    body.pin = pin
+  }
+  return request('/api/protection', {
+    method: 'POST',
+    ignoreUnauthorized: true,
+    body: JSON.stringify(body),
+  })
 }
 
 export function fetchSettings() {
@@ -331,40 +352,41 @@ export const STATUS_META = {
     ownerLabel: 'Auto-Blocked',
     socLabel: 'AUTO_QUARANTINED',
     tone: 'danger',
-    dotClass: 'bg-[#ef4444]',
+    dotClass: 'bg-[var(--hmg-danger)]',
     pillClass:
-      'text-[#ef4444] bg-[rgba(239,68,68,0.10)] border border-[rgba(239,68,68,0.28)]',
+      'text-[var(--hmg-danger)] bg-[var(--hmg-well)] border border-[var(--hmg-danger)]',
   },
   quarantined: {
     ownerLabel: 'Blocked',
     socLabel: 'QUARANTINED',
     tone: 'danger',
-    dotClass: 'bg-[#ef4444]',
+    dotClass: 'bg-[var(--hmg-danger)]',
     pillClass:
-      'text-[#ef4444] bg-[rgba(239,68,68,0.10)] border border-[rgba(239,68,68,0.28)]',
+      'text-[var(--hmg-danger)] bg-[var(--hmg-well)] border border-[var(--hmg-danger)]',
   },
   pending_approval: {
     ownerLabel: 'Needs Approval',
     socLabel: 'PENDING_APPROVAL',
     tone: 'warn',
-    dotClass: 'bg-[#f59e0b]',
+    dotClass: 'bg-[var(--hmg-warn)]',
     pillClass:
-      'text-[#f59e0b] bg-[rgba(245,158,11,0.10)] border border-[rgba(245,158,11,0.28)]',
+      'text-[var(--hmg-warn)] bg-[var(--hmg-well)] border border-[var(--hmg-warn)]',
   },
   released: {
     ownerLabel: 'Unblocked',
     socLabel: 'RELEASED',
     tone: 'safe',
-    dotClass: 'bg-[#22c55e]',
+    dotClass: 'bg-[var(--hmg-safe)]',
     pillClass:
-      'text-[#22c55e] bg-[rgba(34,197,94,0.10)] border border-[rgba(34,197,94,0.28)]',
+      'text-[var(--hmg-safe)] bg-[var(--hmg-well)] border border-[var(--hmg-safe)]',
   },
   dismissed: {
     ownerLabel: 'Dismissed',
     socLabel: 'DISMISSED',
     tone: 'muted',
-    dotClass: 'bg-[#565e70]',
-    pillClass: 'text-[#8b93a7] bg-[#171a21] border border-[#222631]',
+    dotClass: 'bg-[var(--hmg-text-muted)]',
+    pillClass:
+      'text-[var(--hmg-text-secondary)] bg-[var(--hmg-well)] border border-[var(--hmg-border)]',
   },
 }
 
@@ -374,8 +396,9 @@ export function getStatusMeta(status) {
       ownerLabel: status || 'Unknown',
       socLabel: String(status || 'UNKNOWN').toUpperCase(),
       tone: 'muted',
-      dotClass: 'bg-[#565e70]',
-      pillClass: 'text-[#8b93a7] bg-[#171a21] border border-[#222631]',
+      dotClass: 'bg-[var(--hmg-text-muted)]',
+      pillClass:
+        'text-[var(--hmg-text-secondary)] bg-[var(--hmg-well)] border border-[var(--hmg-border)]',
     }
   )
 }
@@ -384,16 +407,17 @@ export const TIER_META = {
   high: {
     label: 'HIGH',
     pillClass:
-      'text-[#ef4444] bg-[rgba(239,68,68,0.10)] border border-[rgba(239,68,68,0.28)]',
+      'text-[var(--hmg-danger)] bg-[var(--hmg-well)] border border-[var(--hmg-danger)]',
   },
   medium: {
     label: 'MEDIUM',
     pillClass:
-      'text-[#f59e0b] bg-[rgba(245,158,11,0.10)] border border-[rgba(245,158,11,0.28)]',
+      'text-[var(--hmg-warn)] bg-[var(--hmg-well)] border border-[var(--hmg-warn)]',
   },
   noise: {
     label: 'NOISE',
-    pillClass: 'text-[#8b93a7] bg-[#171a21] border border-[#222631]',
+    pillClass:
+      'text-[var(--hmg-text-secondary)] bg-[var(--hmg-well)] border border-[var(--hmg-border)]',
   },
 }
 
@@ -401,7 +425,8 @@ export function getRiskTierMeta(tier) {
   return (
     TIER_META[tier] || {
       label: String(tier || 'LOW').toUpperCase(),
-      pillClass: 'text-[#8b93a7] bg-[#171a21] border border-[#222631]',
+      pillClass:
+        'text-[var(--hmg-text-secondary)] bg-[var(--hmg-well)] border border-[var(--hmg-border)]',
     }
   )
 }

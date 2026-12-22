@@ -49,5 +49,7 @@ sudo nft add table inet hmg_guard
 sudo nft add set inet hmg_guard quarantined_ips '{ type ipv4_addr; flags timeout; timeout 1h; }'
 sudo nft add chain inet hmg_guard forward '{ type filter hook forward priority 0; policy accept; }'
 sudo nft add rule inet hmg_guard forward ip saddr @quarantined_ips ip daddr 10.10.20.50 drop
+sudo nft add chain inet hmg_guard input '{ type filter hook input priority 0; policy accept; }'
+sudo nft add rule inet hmg_guard input ip saddr @quarantined_ips tcp dport '{ 8000, 5173 }' drop
 
 echo "Lab ready: LAN GW=10.10.10.1 | Attacker=10.10.10.10 | Normal=10.10.10.20 | Protected=10.10.20.50"

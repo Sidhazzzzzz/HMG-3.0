@@ -68,6 +68,39 @@ def get_token_ttl_seconds() -> int:
     return max(60, int(raw))
 
 
+def is_dev_defaults_allowed() -> bool:
+    return os.environ.get("HMG_ALLOW_DEV_DEFAULTS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+def validate_security_config() -> None:
+    """Refuse startup if required secrets are missing or left on public defaults."""
+    if is_dev_defaults_allowed():
+        return
+
+    issues: list[str] = []
+    owner_pin = os.environ.get("HMG_OWNER_PIN", "")
+    analyst_password = os.environ.get("HMG_ANALYST_PASSWORD", "")
+    ingest_key = os.environ.get("HMG_INGEST_KEY", "")
+
+    if not owner_pin or owner_pin == DEFAULT_OWNER_PIN:
+        issues.append("HMG_OWNER_PIN")
+    if not analyst_password or analyst_password == DEFAULT_ANALYST_PASSWORD:
+        issues.append("HMG_ANALYST_PASSWORD")
+    if not ingest_key or ingest_key == DEFAULT_INGEST_KEY:
+        issues.append("HMG_INGEST_KEY")
+
+    if issues:
+        raise RuntimeError(
+            "Refusing to start with missing or default secrets: "
+            + ", ".join(issues)
+            + ". Set strong environment variables or set HMG_ALLOW_DEV_DEFAULTS=1 for local dev/tests."
+        )
+
+
 def is_auth_disabled() -> bool:
     return os.environ.get("HMG_AUTH_DISABLED", "false").strip().lower() in {
         "1",

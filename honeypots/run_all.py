@@ -70,6 +70,9 @@ async def run_all_decoys() -> None:
 
 def main() -> None:
     """CLI entry point for launching all honeypot decoys."""
+    from honeypots.common import validate_ingest_key_config
+
+    validate_ingest_key_config()
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",

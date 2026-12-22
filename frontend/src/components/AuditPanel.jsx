@@ -15,33 +15,40 @@ export default function AuditPanel({
   onVerify,
 }) {
   const [expandedId, setExpandedId] = useState(null)
-
   const isValid = verifyResult?.valid !== false
 
   return (
-    <section className="bg-[#101217] border border-[#222631] rounded-lg overflow-hidden flex flex-col">
-      <div className="px-4 py-2.5 border-b border-[#222631] flex flex-wrap items-center justify-between gap-2">
+    <section
+      className="border rounded-md overflow-hidden flex flex-col"
+      style={{
+        backgroundColor: 'var(--hmg-surface)',
+        borderColor: 'var(--hmg-border)',
+      }}
+    >
+      <div
+        className="px-4 h-10 border-b flex flex-wrap items-center justify-between gap-2"
+        style={{ borderColor: 'var(--hmg-border)' }}
+      >
         <div className="flex items-center gap-2">
-          <h3 className="text-xs font-medium uppercase tracking-wider text-[#8b93a7]">
-            Tamper-Evident Audit Log
-          </h3>
+          <h3 className="text-xs font-semibold tracking-tight">Audit Ledger</h3>
           {verifyResult && (
             <span
-              className={`inline-flex items-center gap-1 font-mono-tech text-[11px] px-2 py-0.5 rounded ${
-                isValid
-                  ? 'text-[#22c55e] bg-[rgba(34,197,94,0.10)] border border-[rgba(34,197,94,0.28)]'
-                  : 'text-[#ef4444] bg-[rgba(239,68,68,0.10)] border border-[rgba(239,68,68,0.28)]'
-              }`}
+              className="inline-flex items-center gap-1 font-mono-tech text-[11px] px-2 py-0.5 rounded border"
+              style={{
+                borderColor: isValid ? 'var(--hmg-safe)' : 'var(--hmg-danger)',
+                color: isValid ? 'var(--hmg-safe)' : 'var(--hmg-danger)',
+                backgroundColor: 'var(--hmg-well)',
+              }}
             >
               {isValid ? (
                 <>
                   <ShieldCheck className="w-3 h-3" />
-                  <span>Chain Valid ({verifyResult.checked_records})</span>
+                  <span>Valid ({verifyResult.checked_records})</span>
                 </>
               ) : (
                 <>
                   <ShieldAlert className="w-3 h-3" />
-                  <span>Broken at #{verifyResult.broken_at_id}</span>
+                  <span>Broken #{verifyResult.broken_at_id}</span>
                 </>
               )}
             </span>
@@ -52,16 +59,26 @@ export default function AuditPanel({
           type="button"
           onClick={onVerify}
           disabled={verifying}
-          className="px-2.5 py-1 text-xs font-medium rounded border border-[#222631] bg-[#090a0d] text-[#edf0f5] hover:bg-[#171a21] transition-colors disabled:opacity-50"
+          className="px-2.5 py-1 text-[11px] font-medium rounded border disabled:opacity-50"
+          style={{
+            backgroundColor: 'var(--hmg-well)',
+            borderColor: 'var(--hmg-border-strong)',
+            color: 'var(--hmg-text-primary)',
+          }}
         >
-          {verifying ? 'Verifying...' : 'Verify Chain'}
+          {verifying ? 'Verifying...' : 'Verify Hash Chain'}
         </button>
       </div>
 
       {entries.length === 0 ? (
-        <div className="p-4 text-xs text-[#565e70]">No audit records yet.</div>
+        <div
+          className="px-4 py-5 text-xs"
+          style={{ color: 'var(--hmg-text-muted)' }}
+        >
+          No audit ledger records yet.
+        </div>
       ) : (
-        <div className="divide-y divide-[#222631] max-h-80 overflow-y-auto">
+        <div className="divide-y max-h-[520px] overflow-y-auto" style={{ borderColor: 'var(--hmg-border)' }}>
           {entries.map((entry) => {
             const expanded = expandedId === entry.id
             const brokenHere =
@@ -72,11 +89,12 @@ export default function AuditPanel({
             return (
               <div
                 key={entry.id}
-                className={`px-4 py-2.5 transition-colors ${
-                  brokenHere
-                    ? 'bg-[rgba(239,68,68,0.08)]'
-                    : 'hover:bg-[#171a21]'
-                }`}
+                className="px-4 py-2.5 border-b last:border-b-0"
+                style={{
+                  borderColor: 'var(--hmg-border)',
+                  borderLeftWidth: brokenHere ? '2px' : '0px',
+                  borderLeftColor: 'var(--hmg-danger)',
+                }}
               >
                 <button
                   type="button"
@@ -84,45 +102,51 @@ export default function AuditPanel({
                   className="w-full text-left flex flex-wrap items-center justify-between gap-2"
                 >
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
-                    <span className="font-mono-tech text-[11px] text-[#565e70]">
+                    <span
+                      className="font-mono-tech text-[11px]"
+                      style={{ color: 'var(--hmg-text-muted)' }}
+                    >
                       #{entry.id}
                     </span>
-                    <span className="font-mono-tech text-xs font-medium text-[#edf0f5]">
+                    <span className="font-mono-tech text-xs font-medium">
                       {entry.action}
                     </span>
-                    <span className="font-mono-tech text-[11px] text-[#8b93a7] bg-[#090a0d] border border-[#222631] rounded px-1.5 py-0.5">
+                    <span
+                      className="font-mono-tech text-[11px] px-1.5 py-0.5 rounded border"
+                      style={{
+                        borderColor: 'var(--hmg-border)',
+                        backgroundColor: 'var(--hmg-well)',
+                        color: 'var(--hmg-text-secondary)',
+                      }}
+                    >
                       {entry.actor}
                     </span>
                   </div>
 
-                  <div className="flex items-center gap-3">
+                  <div className="flex items-center gap-3 font-mono-tech text-[11px]">
                     <span
-                      className="font-mono-tech text-[11px] text-[#565e70]"
+                      style={{ color: 'var(--hmg-text-muted)' }}
                       title={entry.curr_hash}
                     >
                       {shortHash(entry.curr_hash)}
                     </span>
-                    <span className="font-mono-tech text-[11px] text-[#565e70]">
+                    <span style={{ color: 'var(--hmg-text-muted)' }}>
                       {formatUtcTime(entry.timestamp)}
                     </span>
                   </div>
                 </button>
 
                 {expanded && (
-                  <div className="mt-2 bg-[#090a0d] border border-[#222631] rounded p-2.5 font-mono-tech text-[11px] space-y-1 text-[#8b93a7]">
-                    <div className="break-all">
-                      <span className="text-[#565e70]">prev_hash: </span>
-                      {entry.prev_hash}
-                    </div>
-                    <div className="break-all">
-                      <span className="text-[#565e70]">curr_hash: </span>
-                      <span className="text-[#edf0f5]">{entry.curr_hash}</span>
-                    </div>
-                    <div className="break-all pt-1 border-t border-[#222631]">
-                      <span className="text-[#565e70]">payload: </span>
-                      {entry.payload_json}
-                    </div>
-                  </div>
+                  <pre
+                    className="mt-2 rounded border p-3 font-mono-tech text-[11px] overflow-x-auto whitespace-pre-wrap break-all"
+                    style={{
+                      backgroundColor: 'var(--hmg-terminal-bg)',
+                      borderColor: 'var(--hmg-terminal-border)',
+                      color: 'var(--hmg-terminal-fg)',
+                    }}
+                  >
+                    {`prev_hash: ${entry.prev_hash}\ncurr_hash: ${entry.curr_hash}\npayload:   ${entry.payload_json}`}
+                  </pre>
                 )}
               </div>
             )

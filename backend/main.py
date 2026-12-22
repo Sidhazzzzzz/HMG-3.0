@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
+import subprocess
+import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from fastapi import (
@@ -12,12 +15,15 @@ from fastapi import (
     FastAPI,
     HTTPException,
     Query,
+    Request,
     Response,
     WebSocket,
     WebSocketDisconnect,
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from backend.alerts import get_alerts_configured, schedule_incident_alert
@@ -28,8 +34,10 @@ from backend.auth import (
     get_current_user,
     get_token_ttl_seconds,
     is_auth_disabled,
+    is_dev_defaults_allowed,
     require_analyst,
     require_owner,
+    validate_security_config,
     verify_ingest_key,
     verify_token,
 )
@@ -53,6 +61,7 @@ from backend.devices import resolve_friendly_name
 from backend.engine import (
     analyze_incident_events,
     get_auto_block_enabled,
+    get_enforced_ips,
     process_event,
 )
 from backend.exports import (
@@ -113,8 +122,20 @@ class AutoBlockToggleRequest(BaseModel):
     auto_block_enabled: bool | None = None
 
 
+class ProtectionUpdateRequest(BaseModel):
+    """Payload for toggling automatic blocking via /api/protection."""
+
+    auto_block: bool | None = None
+    auto_block_enabled: bool | None = None
+    pin: str | None = None
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    # Refuse startup with default/missing secrets unless HMG_ALLOW_DEV_DEFAULTS=1.
+    # For production, start uvicorn with --no-proxy-headers so request.client.host
+    # cannot be spoofed via X-Forwarded-For.
+    validate_security_config()
     init_db()
     yield
 
@@ -132,6 +153,35 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+LOGIN_RATE_LIMIT_MAX_FAILURES = 5
+LOGIN_RATE_LIMIT_WINDOW_SECONDS = 60.0
+_FAILED_LOGIN_ATTEMPTS: dict[str, list[float]] = {}
+
+
+def reset_login_rate_limiter() -> None:
+    """Clear in-memory failed login timestamps (intended for tests)."""
+    _FAILED_LOGIN_ATTEMPTS.clear()
+
+
+def _prune_login_attempts(client_ip: str, now: float) -> list[float]:
+    cutoff = now - LOGIN_RATE_LIMIT_WINDOW_SECONDS
+    recent = [ts for ts in _FAILED_LOGIN_ATTEMPTS.get(client_ip, []) if ts > cutoff]
+    if recent:
+        _FAILED_LOGIN_ATTEMPTS[client_ip] = recent
+    else:
+        _FAILED_LOGIN_ATTEMPTS.pop(client_ip, None)
+    return recent
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next: Any) -> Response:
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    return response
 
 
 def _format_event_row(row: Any) -> dict[str, Any]:
@@ -151,7 +201,50 @@ def _format_event_row(row: Any) -> dict[str, Any]:
     }
 
 
-def _enrich_incident(conn: Any, inc_row: Any, include_timeline: bool) -> dict[str, Any]:
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
+
+
+def _is_loopback_client(request: Request) -> bool:
+    host = request.client.host if request.client else ""
+    if host in LOOPBACK_HOSTS:
+        return True
+    # Starlette TestClient uses synthetic peer "testclient"; permit only under
+    # explicit HMG_ALLOW_DEV_DEFAULTS=1 so production strictly enforces loopback.
+    return host == "testclient" and is_dev_defaults_allowed()
+
+
+def _set_auto_block_setting(new_value: bool, actor: str, action: str) -> None:
+    now_iso = utc_now_iso()
+    conn = get_connection()
+    try:
+        with conn:
+            for key in ("auto_block_enabled", "auto_quarantine"):
+                conn.execute(
+                    """
+                    INSERT INTO settings (key, value_json, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (key, canonical_json(new_value), now_iso),
+                )
+    finally:
+        conn.close()
+
+    append_audit(
+        actor=actor,
+        action=action,
+        payload={"auto_block": new_value, "auto_block_enabled": new_value},
+    )
+
+
+def _enrich_incident(
+    conn: Any,
+    inc_row: Any,
+    include_timeline: bool,
+    enforced_ips: set[str] | None = None,
+) -> dict[str, Any]:
     inc_id = int(inc_row["id"])
     source_ip = inc_row["source_ip"]
     event_rows = conn.execute(
@@ -174,14 +267,20 @@ def _enrich_incident(conn: Any, inc_row: Any, include_timeline: bool) -> dict[st
 
     timeline = [_format_event_row(r) for r in event_rows]
     analysis = analyze_incident_events(source_ip, timeline, status=inc_row["status"])
+    live_enforced = (
+        enforced_ips if enforced_ips is not None else get_enforced_ips()
+    )
 
     payload = {
         "id": inc_id,
         "source_ip": source_ip,
         "friendly_name": analysis["friendly_name"],
         "status": inc_row["status"],
+        "enforced": source_ip in live_enforced,
         "severity": inc_row["severity"],
-        "reason": inc_row["reason"] or analysis["owner_summary"],
+        # Generate owner summary at read time so it always reflects live status
+        # with plain, jargon-free language.
+        "reason": analysis["owner_summary"],
         "event_count": int(inc_row["event_count"]),
         "first_seen": inc_row["first_seen"],
         "last_seen": inc_row["last_seen"],
@@ -192,7 +291,8 @@ def _enrich_incident(conn: Any, inc_row: Any, include_timeline: bool) -> dict[st
         "risk_breakdown": analysis["risk_breakdown"],
         "mitre_tags": analysis["mitre_tags"],
         "iocs": analysis["iocs"],
-        "owner_summary": inc_row["reason"] or analysis["owner_summary"],
+        "owner_summary": analysis["owner_summary"],
+        "replay_steps": analysis["replay_steps"],
     }
     if include_timeline:
         payload["timeline"] = timeline
@@ -221,13 +321,24 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
 
 @app.post("/api/auth/login")
-async def login(body: LoginRequest) -> dict[str, Any]:
+async def login(body: LoginRequest, request: Request) -> dict[str, Any]:
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    recent_failures = _prune_login_attempts(client_ip, now)
+    if len(recent_failures) >= LOGIN_RATE_LIMIT_MAX_FAILURES:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed login attempts. Try again in 60 seconds.",
+        )
+
     user = authenticate_credentials(
         pin=body.pin,
         username=body.username,
         password=body.password,
     )
     if user is None:
+        recent_failures.append(now)
+        _FAILED_LOGIN_ATTEMPTS[client_ip] = recent_failures
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid credentials",
@@ -261,8 +372,14 @@ async def health_check() -> dict[str, Any]:
 @app.post("/api/events", status_code=201)
 async def ingest_event(
     event: HoneypotEventIn,
+    request: Request,
     _ingest_actor: str = Depends(verify_ingest_key),
 ) -> dict[str, Any]:
+    if not _is_loopback_client(request):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Event ingestion is restricted to loopback addresses",
+        )
     result = process_event(event)
     await ws_manager.broadcast(
         "event_received",
@@ -357,10 +474,14 @@ async def list_incidents(
     view: str | None = Query(default=None),
     _user: AuthUser = Depends(require_owner),
 ) -> list[dict[str, Any]]:
+    enforced_ips = get_enforced_ips()
     conn = get_connection()
     try:
         rows = conn.execute("SELECT * FROM incidents ORDER BY id DESC").fetchall()
-        incidents = [_enrich_incident(conn, row, include_timeline=False) for row in rows]
+        incidents = [
+            _enrich_incident(conn, row, include_timeline=False, enforced_ips=enforced_ips)
+            for row in rows
+        ]
         if view == "owner":
             return [inc for inc in incidents if inc["risk_tier"] != "noise"]
         return incidents
@@ -666,7 +787,18 @@ async def dismiss_incident(
 async def list_firewall_rules(
     _user: AuthUser = Depends(require_analyst),
 ) -> dict[str, Any]:
-    raw_output = list_table_ruleset()
+    try:
+        raw_output = list_table_ruleset()
+    except (subprocess.CalledProcessError, FileNotFoundError, PermissionError):
+        return {
+            "table": f"{NFT_TABLE_FAMILY} {NFT_TABLE_NAME}",
+            "set": NFT_SET_NAME,
+            "raw": "# nftables unavailable (run setup_lab.sh or set HMG_NFT_DRY_RUN=1)",
+            "rules": [],
+            "elements": [],
+            "count": 0,
+            "available": False,
+        }
     elements = parse_nft_set_elements(raw_output)
     return {
         "table": f"{NFT_TABLE_FAMILY} {NFT_TABLE_NAME}",
@@ -675,6 +807,7 @@ async def list_firewall_rules(
         "rules": elements,
         "elements": elements,
         "count": len(elements),
+        "available": True,
     }
 
 
@@ -728,6 +861,53 @@ async def get_settings(
         conn.close()
 
 
+@app.get("/api/protection")
+async def get_protection(
+    _user: AuthUser = Depends(require_owner),
+) -> dict[str, bool]:
+    enabled = get_auto_block_enabled()
+    return {"auto_block": enabled, "auto_block_enabled": enabled}
+
+
+@app.post("/api/protection")
+async def update_protection(
+    body: ProtectionUpdateRequest,
+    request: Request,
+    user: AuthUser = Depends(require_owner),
+) -> dict[str, bool]:
+    current = get_auto_block_enabled()
+    if body.auto_block is not None:
+        new_value = body.auto_block
+    elif body.auto_block_enabled is not None:
+        new_value = body.auto_block_enabled
+    else:
+        new_value = not current
+
+    # Owner must confirm their PIN to disable automatic blocking (rate-limited).
+    if user.role == "owner" and new_value is False:
+        client_ip = request.client.host if request.client else "unknown"
+        now = time.monotonic()
+        recent_failures = _prune_login_attempts(client_ip, now)
+        if len(recent_failures) >= LOGIN_RATE_LIMIT_MAX_FAILURES:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many failed login attempts. Try again in 60 seconds.",
+            )
+        pin_value = (body.pin or "").strip()
+        if not pin_value or authenticate_credentials(pin=pin_value) is None:
+            recent_failures.append(now)
+            _FAILED_LOGIN_ATTEMPTS[client_ip] = recent_failures
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Valid Owner PIN required to turn off automatic blocking.",
+            )
+
+    _set_auto_block_setting(new_value, actor=user.actor, action="protection_updated")
+    payload = {"auto_block": new_value, "auto_block_enabled": new_value}
+    await ws_manager.broadcast("settings_updated", payload)
+    return payload
+
+
 @app.post("/api/settings/auto-block")
 async def toggle_auto_block(
     body: AutoBlockToggleRequest | None = None,
@@ -741,29 +921,38 @@ async def toggle_auto_block(
     else:
         new_value = not current
 
-    now_iso = utc_now_iso()
-    conn = get_connection()
-    try:
-        with conn:
-            for key in ("auto_block_enabled", "auto_quarantine"):
-                conn.execute(
-                    """
-                    INSERT INTO settings (key, value_json, updated_at)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(key) DO UPDATE SET
-                        value_json = excluded.value_json,
-                        updated_at = excluded.updated_at
-                    """,
-                    (key, canonical_json(new_value), now_iso),
-                )
-    finally:
-        conn.close()
-
-    append_audit(
-        actor=user.actor,
-        action="settings_updated",
-        payload={"auto_block_enabled": new_value},
-    )
-    payload = {"auto_block_enabled": new_value}
+    _set_auto_block_setting(new_value, actor=user.actor, action="settings_updated")
+    payload = {"auto_block": new_value, "auto_block_enabled": new_value}
     await ws_manager.broadcast("settings_updated", payload)
     return payload
+
+
+FRONTEND_DIST_DIR = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+FRONTEND_ASSETS_DIR = FRONTEND_DIST_DIR / "assets"
+FRONTEND_INDEX_FILE = FRONTEND_DIST_DIR / "index.html"
+
+if FRONTEND_ASSETS_DIR.is_dir():
+    app.mount(
+        "/assets",
+        StaticFiles(directory=str(FRONTEND_ASSETS_DIR)),
+        name="frontend-assets",
+    )
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+async def serve_spa(full_path: str) -> Response:
+    if (
+        full_path == "api"
+        or full_path.startswith("api/")
+        or full_path == "ws"
+        or full_path.startswith("ws/")
+    ):
+        raise HTTPException(status_code=404, detail="Not found")
+    if not FRONTEND_INDEX_FILE.is_file():
+        raise HTTPException(status_code=404, detail="Frontend build not found")
+    if full_path:
+        dist_root = FRONTEND_DIST_DIR.resolve()
+        candidate = (FRONTEND_DIST_DIR / full_path).resolve()
+        if candidate.is_file() and candidate.is_relative_to(dist_root):
+            return FileResponse(str(candidate))
+    return FileResponse(str(FRONTEND_INDEX_FILE))
