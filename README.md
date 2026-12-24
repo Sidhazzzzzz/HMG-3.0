@@ -19,29 +19,39 @@ Small offices and clinics run unsegmented flat LANs where one compromised workst
 ## Architecture
 
 ```mermaid
-flowchart LR
-  subgraph LAN["LAN Zone (10.10.10.0/24)"]
-    FD["Front Desk PC (10.10.10.20)"]
-    AT["Suspicious Host (10.10.10.10)"]
-  end
+flowchart TB
+    subgraph LAN["LAN Zone · 10.10.10.0/24"]
+        direction LR
+        FD["Front Desk PC<br/>10.10.10.20"]:::safe
+        ATK["Suspicious Host<br/>10.10.10.10"]:::danger
+    end
 
-  subgraph GW["HMG Gateway (10.10.10.1)"]
-    DECOYS["4 Async Decoys (8088 / 2222 / 4450 / 6379)"]
-    API["FastAPI (:8000) + Risk Engine"]
-    DB["SQLite SHA-256 Audit Chain"]
-    NFT["inet hmg_guard @quarantined_ips (1h TTL)"]
-  end
+    subgraph GW["HMG Gateway · 10.10.10.1"]
+        direction TB
+        DECOYS["4 Async Decoys<br/>HTTP :8088 · SSH :2222 · SMB :4450 · Redis :6379"]:::decoy
+        API["FastAPI Engine (:8000)<br/>5-Min Correlation & MITRE Scoring"]:::core
+        subgraph ENF[" "]
+            direction LR
+            DB["SQLite SHA-256<br/>Append-Only Audit Chain"]:::core
+            NFT["Linux nftables<br/>inet hmg_guard @quarantined_ips (1h TTL)"]:::danger
+        end
+        DECOYS -->|"Loopback POST /api/events"| API
+        API --> DB
+        API -->|"Score >= 70"| NFT
+    end
 
-  subgraph PROT["Protected Zone (10.10.20.0/24)"]
-    BILL["MedCare Clinic Portal (10.10.20.50:8080)"]
-  end
+    subgraph PROT["Protected Zone · 10.10.20.0/24"]
+        SRV["MedCare Clinic Billing Server<br/>10.10.20.50:8080"]:::safe
+    end
 
-  FD -->|"Allowed bypass"| BILL
-  AT -->|"Probes / lateral movement"| DECOYS
-  DECOYS -->|"Loopback POST /api/events"| API
-  API --> DB
-  API -->|"Score >= 70"| NFT
-  NFT -.->|"DROP (quarantined IPs)"| BILL
+    FD -->|"Allowed Bypass Lane"| SRV
+    ATK -->|"Probes / Lateral Movement"| DECOYS
+    NFT -.->|"DROP Forward + Console"| SRV
+
+    classDef safe fill:#0d3b2e,stroke:#22c55e,color:#ecfdf5,stroke-width:1.5px
+    classDef danger fill:#450a0a,stroke:#ef4444,color:#fef2f2,stroke-width:1.5px
+    classDef decoy fill:#422006,stroke:#f59e0b,color:#fffbeb,stroke-width:1.5px
+    classDef core fill:#0f172a,stroke:#38bdf8,color:#f0f9ff,stroke-width:1.5px
 ```
 
 - **`noise` (`0–39`):** Logged in SQLite and Analyst View; filtered out of Owner View.
@@ -63,12 +73,12 @@ flowchart LR
 
 ## Benchmarks
 
-Results from a **100-run sequential Linux namespace lab benchmark** (`Linux 7.0.0-48-generic`, `nftables v1.1.6`) with rotated source IPs (`10.10.10.100–10.10.10.199`), pre-block assertions before each timer start, and expanded benign decoy traffic. Raw per-run rows are recorded in [benchmark_results.csv](benchmark_results.csv).
+Results from a **100-run sequential Linux namespace lab benchmark** (`Linux 7.0.0-48-generic`, `nftables v1.1.6`) with rotated source IPs (`10.10.10.100–10.10.10.199`), pre-block assertions before each timer start, and expanded benign decoy traffic. Raw per-run rows are in [benchmark_results.csv](benchmark_results.csv).
 
-| Mode | Runs + Benign | `trigger_to_block_ms` min | p50 | p95 | max | Blocks Enforced | False Positives |
-| --- | --- | ---: | ---: | ---: | ---: | --- | --- |
-| **Live Kernel (`nftables` Linux netns)** | `runs=100, benign=20` | `226.66 ms` | `311.13 ms` | `381.76 ms` | `419.20 ms` | `100/100` (`missed=0`) | `0/20` (`0.00%`) |
-| **Dry-Run (`--dry-run`, in-memory set)** | `runs=30, benign=20` | `7.33 ms` | `12.90 ms` | `14.37 ms` | `16.37 ms` | `30/30` (`missed=0`) | `0/20` (`0.00%`) |
+| Mode | Runs / Benign | Min (ms) | p50 (ms) | p95 (ms) | Max (ms) | Enforced | False Positives |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Live Kernel** (`nftables` netns) | 100 / 20 | 226.66 | **311.13** | **381.76** | 419.20 | 100/100 | 0/20 (0%) |
+| **Dry-Run** (in-memory set) | 30 / 20 | 7.33 | 12.90 | 14.37 | 16.37 | 30/30 | 0/20 (0%) |
 
 <details>
 <summary><strong>Tool Compatibility Verification Commands (click to expand)</strong></summary>
