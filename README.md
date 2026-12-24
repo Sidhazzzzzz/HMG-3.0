@@ -1,12 +1,16 @@
-# HMG 3.0 — Deception-Driven Threat Detection & Server Quarantine Gateway
+# HMG 3.0
 
-![CI](https://github.com/Sidhazzzzzz/HMG-3.0/actions/workflows/ci.yml/badge.svg)
+**Honeypot gateway that detects lateral movement on a LAN and drops attackers in the Linux kernel via `nftables`.**
 
-`Python 3 · FastAPI · AsyncIO · Linux nftables · SQLite · React 19 · Three.js`
+[![CI](https://github.com/Sidhazzzzzz/HMG-3.0/actions/workflows/ci.yml/badge.svg)](https://github.com/Sidhazzzzzz/HMG-3.0/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/Python_3-0f172a?style=flat&logo=python&logoColor=38bdf8)
+![FastAPI](https://img.shields.io/badge/FastAPI-0f172a?style=flat&logo=fastapi&logoColor=10b981)
+![nftables](https://img.shields.io/badge/Linux_nftables-0f172a?style=flat&logo=linux&logoColor=ef4444)
+![SQLite](https://img.shields.io/badge/SQLite-0f172a?style=flat&logo=sqlite&logoColor=60a5fa)
+![React](https://img.shields.io/badge/React_19-0f172a?style=flat&logo=react&logoColor=38bdf8)
+![Three.js](https://img.shields.io/badge/Three.js-0f172a?style=flat&logo=threedotjs&logoColor=f8fafc)
 
 [Architecture](#architecture) · [Live Console](#live-console) · [Benchmarks](#benchmarks) · [Threat Model](#threat-model--honest-limitations) · [Quickstart](#quickstart)
-
-Small offices and clinics run unsegmented flat LANs where one compromised workstation can reach billing or patient servers directly. HMG 3.0 places four async decoy sensors on the LAN gateway, scores multi-protocol probes in a 5-minute window, and isolates offending IPv4 hosts from the protected server via atomic Linux `nftables` timeout sets.
 
 ![SOC Analyst 3D Topology](docs/images/analyst-3d.png)
 
