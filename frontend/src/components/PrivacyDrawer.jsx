@@ -28,7 +28,7 @@ export default function PrivacyDrawer({ open, onClose }) {
           onClick={onClose}
           role="dialog"
           aria-modal="true"
-          aria-label="Privacy and DPDP Act 2023 Notice"
+          aria-label="Privacy and Local Storage Notice"
         >
           <motion.aside
             key="privacy-panel"
@@ -49,7 +49,7 @@ export default function PrivacyDrawer({ open, onClose }) {
               style={{ borderColor: 'var(--hmg-border)' }}
             >
               <h2 className="text-sm font-semibold tracking-tight">
-                Privacy, DPDP Act 2023 &amp; Operator Terms
+                Privacy &amp; Operator Terms
               </h2>
               <button
                 type="button"
@@ -71,7 +71,7 @@ export default function PrivacyDrawer({ open, onClose }) {
                   className="text-[11px] font-mono-tech uppercase tracking-wider"
                   style={{ color: 'var(--hmg-text-muted)' }}
                 >
-                  India DPDP Act 2023 / Rules 2025 — Data Minimization
+                  Local-Only · Data Minimization
                 </h3>
                 <p style={{ color: 'var(--hmg-text-secondary)' }}>
                   HMG 3.0 processes strictly necessary local network security

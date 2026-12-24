@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import shlex
 import uuid
 from typing import Any
@@ -18,6 +19,23 @@ logger = logging.getLogger("hmg.honeypots.ssh")
 
 DEFAULT_SSH_PORT = 2222
 SHELL_PROMPT = "root@clinic-nas:~# "
+MAX_COMMAND_LEN = 256
+
+_INLINE_CRED_PATTERNS = (
+    re.compile(r"(?i)(--(?:password|passwd|pwd|token|secret|api[-_]?key)=)(\S+)"),
+    re.compile(r"(?i)(--(?:password|passwd|pwd|token|secret|api[-_]?key)\s+)(\S+)"),
+    re.compile(r"(?i)(\b(?:mysql|mariadb|sshpass|redis-cli)\b[^\n]*?\s-p)(\S+)"),
+    re.compile(r"(?i)(\b(?:bearer|basic)\s+)([A-Za-z0-9._~+/=-]+)"),
+    re.compile(r"(?i)(\b(?:password|passwd|pwd|token|access_token|client_secret|api_key|secret)=)(\S+)"),
+)
+
+
+def redact_ssh_command(command: str) -> str:
+    """Redact inline credentials and cap command length before telemetry emission."""
+    cleaned = command[:MAX_COMMAND_LEN]
+    for pattern in _INLINE_CRED_PATTERNS:
+        cleaned = pattern.sub(r"\1[REDACTED]", cleaned)
+    return cleaned
 
 FAKE_ETC_PASSWD = (
     "root:x:0:0:root:/root:/bin/bash\n"
@@ -253,8 +271,8 @@ async def _emit_ssh_command(
         timestamp=ts,
         details={
             "session_id": session_id,
-            "username": username,
-            "command": command,
+            "username": username[:64],
+            "command": redact_ssh_command(command),
             "timestamp": ts,
         },
     )

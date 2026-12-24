@@ -1,8 +1,10 @@
 venv/
+node_modules/
 frontend/node_modules/
 frontend/dist/
 __pycache__/
 *.db
-*.db-journal
+*.db-*
+.env
 .pytest_cache/
 hmg_snapshot*.txt

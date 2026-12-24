@@ -518,10 +518,10 @@ export default function App() {
     }
     const privacyCmd = {
       id: 'privacy',
-      label: 'Open Privacy & DPDP Notice',
+      label: 'Open Privacy Notice',
       group: 'Compliance',
       icon: ShieldCheck,
-      keywords: 'dpdp privacy cookies terms',
+      keywords: 'privacy cookies terms local',
       action: () => setPrivacyOpen(true),
     }
     const signOutCmd = {
@@ -799,7 +799,7 @@ export default function App() {
             }}
           >
             <span className="truncate">
-              DPDP Act 2023 Compliant · Local-Only · Zero Trackers
+              Local-only · No trackers
             </span>
             <button
               type="button"

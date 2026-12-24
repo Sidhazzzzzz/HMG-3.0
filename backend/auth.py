@@ -93,12 +93,16 @@ def validate_security_config() -> None:
     analyst_password = os.environ.get("HMG_ANALYST_PASSWORD", "")
     ingest_key = os.environ.get("HMG_INGEST_KEY", "")
 
-    if not owner_pin or owner_pin == DEFAULT_OWNER_PIN:
-        issues.append("HMG_OWNER_PIN")
-    if not analyst_password or analyst_password == DEFAULT_ANALYST_PASSWORD:
-        issues.append("HMG_ANALYST_PASSWORD")
-    if not ingest_key or ingest_key == DEFAULT_INGEST_KEY:
-        issues.append("HMG_INGEST_KEY")
+    if not owner_pin or owner_pin == DEFAULT_OWNER_PIN or len(owner_pin) < 6:
+        issues.append("HMG_OWNER_PIN (must be non-default and at least 6 characters)")
+    if (
+        not analyst_password
+        or analyst_password == DEFAULT_ANALYST_PASSWORD
+        or len(analyst_password) < 12
+    ):
+        issues.append("HMG_ANALYST_PASSWORD (must be non-default and at least 12 characters)")
+    if not ingest_key or ingest_key == DEFAULT_INGEST_KEY or len(ingest_key) < 12:
+        issues.append("HMG_INGEST_KEY (must be non-default and at least 12 characters)")
 
     if issues:
         raise RuntimeError(

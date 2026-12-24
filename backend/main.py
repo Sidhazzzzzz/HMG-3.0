@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import secrets
@@ -60,7 +61,9 @@ from backend.db import (
 from backend.devices import resolve_friendly_name
 from backend.engine import (
     analyze_incident_events,
+    check_ingest_rate_limit,
     get_auto_block_enabled,
+    get_dropped_events_count,
     get_enforced_ips,
     process_event,
 )
@@ -130,6 +133,35 @@ class ProtectionUpdateRequest(BaseModel):
     pin: str | None = None
 
 
+HEALTH_AUDIT_CACHE_TTL_SECONDS = 60.0
+_HEALTH_AUDIT_CACHE: dict[str, Any] = {"valid": None, "checked_at": 0.0}
+
+
+def reset_health_audit_cache() -> None:
+    """Reset cached audit validity used by /api/health (intended for tests)."""
+    _HEALTH_AUDIT_CACHE["valid"] = None
+    _HEALTH_AUDIT_CACHE["checked_at"] = 0.0
+
+
+def _refresh_health_audit_cache() -> bool:
+    result = verify_audit_chain()
+    is_valid = bool(result.get("valid"))
+    _HEALTH_AUDIT_CACHE["valid"] = is_valid
+    _HEALTH_AUDIT_CACHE["checked_at"] = time.monotonic()
+    return is_valid
+
+
+def _get_cached_audit_valid() -> bool:
+    now = time.monotonic()
+    if (
+        _HEALTH_AUDIT_CACHE["valid"] is None
+        or (now - float(_HEALTH_AUDIT_CACHE["checked_at"]))
+        >= HEALTH_AUDIT_CACHE_TTL_SECONDS
+    ):
+        return _refresh_health_audit_cache()
+    return bool(_HEALTH_AUDIT_CACHE["valid"])
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     # Refuse startup with default/missing secrets unless HMG_ALLOW_DEV_DEFAULTS=1.
@@ -137,6 +169,8 @@ async def lifespan(_: FastAPI):
     # cannot be spoofed via X-Forwarded-For.
     validate_security_config()
     init_db()
+    reset_health_audit_cache()
+    _refresh_health_audit_cache()
     yield
 
 
@@ -253,11 +287,14 @@ def _set_auto_block_setting(new_value: bool, actor: str, action: str) -> None:
     )
 
 
+_ENFORCED_UNSET: Any = object()
+
+
 def _enrich_incident(
     conn: Any,
     inc_row: Any,
     include_timeline: bool,
-    enforced_ips: set[str] | None = None,
+    enforced_ips: Any = _ENFORCED_UNSET,
 ) -> dict[str, Any]:
     inc_id = int(inc_row["id"])
     source_ip = inc_row["source_ip"]
@@ -280,9 +317,17 @@ def _enrich_incident(
         ).fetchall()
 
     timeline = [_format_event_row(r) for r in event_rows]
-    analysis = analyze_incident_events(source_ip, timeline, status=inc_row["status"])
+    analysis = analyze_incident_events(
+        source_ip,
+        timeline,
+        status=inc_row["status"],
+        include_replay_steps=include_timeline,
+    )
     live_enforced = (
-        enforced_ips if enforced_ips is not None else get_enforced_ips()
+        get_enforced_ips() if enforced_ips is _ENFORCED_UNSET else enforced_ips
+    )
+    enforced_flag: bool | None = (
+        source_ip in live_enforced if live_enforced is not None else None
     )
 
     payload = {
@@ -290,7 +335,7 @@ def _enrich_incident(
         "source_ip": source_ip,
         "friendly_name": analysis["friendly_name"],
         "status": inc_row["status"],
-        "enforced": source_ip in live_enforced,
+        "enforced": enforced_flag,
         "severity": inc_row["severity"],
         # Generate owner summary at read time so it always reflects live status
         # with plain, jargon-free language.
@@ -306,10 +351,10 @@ def _enrich_incident(
         "mitre_tags": analysis["mitre_tags"],
         "iocs": analysis["iocs"],
         "owner_summary": analysis["owner_summary"],
-        "replay_steps": analysis["replay_steps"],
     }
     if include_timeline:
         payload["timeline"] = timeline
+        payload["replay_steps"] = analysis.get("replay_steps", [])
     return payload
 
 
@@ -387,11 +432,12 @@ async def auth_me(user: AuthUser = Depends(get_current_user)) -> dict[str, str]:
 
 @app.get("/api/health")
 async def health_check() -> dict[str, Any]:
-    audit = verify_audit_chain()
+    audit_valid = await asyncio.to_thread(_get_cached_audit_valid)
     return {
         "status": "ok",
         "timestamp": utc_now_iso(),
-        "audit_valid": audit["valid"],
+        "audit_valid": audit_valid,
+        "dropped_events": get_dropped_events_count(),
     }
 
 
@@ -406,7 +452,12 @@ async def ingest_event(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Event ingestion is restricted to loopback addresses",
         )
-    result = process_event(event)
+    if not check_ingest_rate_limit(event.source_ip):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Per-source event rate limit exceeded",
+        )
+    result = await asyncio.to_thread(process_event, event)
     await ws_manager.broadcast(
         "event_received",
         {
@@ -500,19 +551,24 @@ async def list_incidents(
     view: str | None = Query(default=None),
     _user: AuthUser = Depends(require_operator),
 ) -> list[dict[str, Any]]:
-    enforced_ips = get_enforced_ips()
-    conn = get_connection()
-    try:
-        rows = conn.execute("SELECT * FROM incidents ORDER BY id DESC").fetchall()
-        incidents = [
-            _enrich_incident(conn, row, include_timeline=False, enforced_ips=enforced_ips)
-            for row in rows
-        ]
-        if view == "owner":
-            return [inc for inc in incidents if inc["risk_tier"] != "noise"]
-        return incidents
-    finally:
-        conn.close()
+    def _load() -> list[dict[str, Any]]:
+        enforced_ips = get_enforced_ips()
+        conn = get_connection()
+        try:
+            rows = conn.execute("SELECT * FROM incidents ORDER BY id DESC").fetchall()
+            incidents = [
+                _enrich_incident(
+                    conn, row, include_timeline=False, enforced_ips=enforced_ips
+                )
+                for row in rows
+            ]
+            if view == "owner":
+                return [inc for inc in incidents if inc["risk_tier"] != "noise"]
+            return incidents
+        finally:
+            conn.close()
+
+    return await asyncio.to_thread(_load)
 
 
 @app.get("/api/incidents/{incident_id}")
@@ -520,16 +576,19 @@ async def get_incident(
     incident_id: int,
     _user: AuthUser = Depends(require_operator),
 ) -> dict[str, Any]:
-    conn = get_connection()
-    try:
-        row = conn.execute(
-            "SELECT * FROM incidents WHERE id = ?", (incident_id,)
-        ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="Incident not found")
-        return _enrich_incident(conn, row, include_timeline=True)
-    finally:
-        conn.close()
+    def _load() -> dict[str, Any]:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                "SELECT * FROM incidents WHERE id = ?", (incident_id,)
+            ).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="Incident not found")
+            return _enrich_incident(conn, row, include_timeline=True)
+        finally:
+            conn.close()
+
+    return await asyncio.to_thread(_load)
 
 
 @app.get("/api/incidents/{incident_id}/export")
@@ -604,9 +663,21 @@ async def manual_quarantine(
     friendly_name = resolve_friendly_name(ip)
     reason = f"{friendly_name} was manually blocked by {user.actor}."
     try:
-        q_result = quarantine_ip(ip, reason=reason)
+        q_result = await asyncio.to_thread(quarantine_ip, ip, reason=reason)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (subprocess.CalledProcessError, FileNotFoundError, PermissionError) as exc:
+        logger.warning("Manual quarantine failed for %s: %s", ip, exc)
+        await asyncio.to_thread(
+            append_audit,
+            user.actor,
+            "manual_quarantine_failed",
+            {"ip": ip, "friendly_name": friendly_name, "error": str(exc)},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Blocking failed for {ip}: firewall command unavailable or denied",
+        ) from exc
 
     now_iso = utc_now_iso()
     conn = get_connection()
@@ -703,9 +774,21 @@ async def manual_release(
     user: AuthUser = Depends(require_operator),
 ) -> dict[str, Any]:
     try:
-        release_result = release_ip(ip)
+        release_result = await asyncio.to_thread(release_ip, ip)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (subprocess.CalledProcessError, FileNotFoundError, PermissionError) as exc:
+        logger.warning("Manual release failed for %s: %s", ip, exc)
+        await asyncio.to_thread(
+            append_audit,
+            user.actor,
+            "quarantine_release_failed",
+            {"ip": ip, "error": str(exc)},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Release failed for {ip}: firewall command unavailable or denied",
+        ) from exc
 
     now_iso = utc_now_iso()
     conn = get_connection()
@@ -781,6 +864,17 @@ async def dismiss_incident(
             ).fetchone()
             if row is None:
                 raise HTTPException(status_code=404, detail="Incident not found")
+            enforced_ips = get_enforced_ips()
+            if enforced_ips is None:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Cannot verify firewall state before dismissing",
+                )
+            if row["source_ip"] in enforced_ips:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Unblock device before dismissing",
+                )
             conn.execute(
                 """
                 UPDATE incidents
@@ -792,7 +886,9 @@ async def dismiss_incident(
             refreshed = conn.execute(
                 "SELECT * FROM incidents WHERE id = ?", (incident_id,)
             ).fetchone()
-            updated = _enrich_incident(conn, refreshed, include_timeline=False)
+            updated = _enrich_incident(
+                conn, refreshed, include_timeline=False, enforced_ips=enforced_ips
+            )
     finally:
         conn.close()
 
@@ -814,7 +910,7 @@ async def list_firewall_rules(
     _user: AuthUser = Depends(require_analyst),
 ) -> dict[str, Any]:
     try:
-        raw_output = list_table_ruleset()
+        raw_output = await asyncio.to_thread(list_table_ruleset)
     except (subprocess.CalledProcessError, FileNotFoundError, PermissionError):
         return {
             "table": f"{NFT_TABLE_FAMILY} {NFT_TABLE_NAME}",
@@ -867,7 +963,10 @@ async def list_audit_records(
 async def verify_audit(
     _user: AuthUser = Depends(require_analyst),
 ) -> dict[str, Any]:
-    return verify_audit_chain()
+    result = await asyncio.to_thread(verify_audit_chain)
+    _HEALTH_AUDIT_CACHE["valid"] = bool(result.get("valid"))
+    _HEALTH_AUDIT_CACHE["checked_at"] = time.monotonic()
+    return result
 
 
 @app.get("/api/settings")

@@ -21,37 +21,41 @@ UTF16_RE = re.compile(rb"(?:[ -~]\x00){3,}")
 UNC_SHARE_RE = re.compile(r"\\\\[A-Za-z0-9._-]+\\([A-Za-z0-9._$-]+)")
 
 
-def extract_smb_indicators(data: bytes) -> tuple[list[str], list[str]]:
-    """Extract printable ASCII/UTF-16LE strings and SMB share names from raw bytes."""
-    strings: list[str] = []
-    seen_strings: set[str] = set()
+def extract_smb_indicators(data: bytes) -> tuple[str, list[str]]:
+    """Extract protocol label and recognized SMB share names (no raw strings)."""
+    if b"\xfeSMB" in data:
+        protocol = "SMB2"
+    elif b"\xffSMB" in data:
+        protocol = "SMB1"
+    else:
+        protocol = "TCP"
 
+    strings: list[str] = []
     for match in ASCII_RE.findall(data):
         text = match.decode("ascii", errors="ignore").strip()
-        if text and text not in seen_strings:
-            seen_strings.add(text)
+        if text:
             strings.append(text)
-
     for match in UTF16_RE.findall(data):
         text = match.decode("utf-16-le", errors="ignore").strip()
-        if text and text not in seen_strings:
-            seen_strings.add(text)
+        if text:
             strings.append(text)
 
     shares: list[str] = []
     seen_shares: set[str] = set()
+    known_lower = {k.lower(): k for k in KNOWN_SHARES}
 
     for text in strings:
         for share_match in UNC_SHARE_RE.findall(text):
-            if share_match not in seen_shares:
-                seen_shares.add(share_match)
-                shares.append(share_match)
+            canonical = known_lower.get(share_match.lower())
+            if canonical and canonical not in seen_shares:
+                seen_shares.add(canonical)
+                shares.append(canonical)
         for known in KNOWN_SHARES:
             if known.lower() in text.lower() and known not in seen_shares:
                 seen_shares.add(known)
                 shares.append(known)
 
-    return strings, shares
+    return protocol, shares[:20]
 
 
 async def start_smb_decoy(
@@ -85,11 +89,12 @@ async def start_smb_decoy(
             except asyncio.TimeoutError:
                 data = b""
 
-            strings, shares = extract_smb_indicators(data)
+            protocol_label, shares = extract_smb_indicators(data)
             logger.info(
-                "SMB probe from %s:%s bytes=%d shares=%s",
+                "SMB probe from %s:%s protocol=%s bytes=%d shares=%s",
                 source_ip,
                 source_port,
+                protocol_label,
                 len(data),
                 shares,
             )
@@ -104,8 +109,8 @@ async def start_smb_decoy(
                 event_type="smb_probe",
                 severity="critical" if shares else "high",
                 details={
+                    "protocol": protocol_label,
                     "bytes_received": len(data),
-                    "extracted_strings": strings[:50],
                     "shares": shares,
                 },
             )

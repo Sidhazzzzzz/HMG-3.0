@@ -91,6 +91,32 @@ def test_refuses_default_secrets_without_dev_opt_in(
     validate_ingest_key_config()
 
 
+def test_auth_enforces_minimum_secret_lengths_outside_dev_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HMG_ALLOW_DEV_DEFAULTS", "0")
+    monkeypatch.setenv("HMG_AUTH_DISABLED", "false")
+    monkeypatch.setenv("HMG_OWNER_PIN", "0000")  # < 6
+    monkeypatch.setenv("HMG_ANALYST_PASSWORD", "x")  # < 12
+    monkeypatch.setenv("HMG_INGEST_KEY", "shortkey")  # < 12
+    monkeypatch.setenv("HMG_AUTH_SECRET", "short-hmac")  # < 16
+
+    with pytest.raises(RuntimeError) as exc_info:
+        validate_security_config()
+    msg = str(exc_info.value)
+    assert "HMG_OWNER_PIN" in msg
+    assert "HMG_ANALYST_PASSWORD" in msg
+    assert "HMG_INGEST_KEY" in msg
+    assert "HMG_AUTH_SECRET" in msg
+
+    # Exactly meeting minimums passes
+    monkeypatch.setenv("HMG_OWNER_PIN", "654321")
+    monkeypatch.setenv("HMG_ANALYST_PASSWORD", "StrongPass12")
+    monkeypatch.setenv("HMG_INGEST_KEY", "IngestKey123")
+    monkeypatch.setenv("HMG_AUTH_SECRET", "AuthSecret16Byte")
+    validate_security_config()
+
+
 def test_events_endpoint_rejects_non_loopback_clients(
     api_client: TestClient,
     monkeypatch: pytest.MonkeyPatch,

@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+import subprocess
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -17,6 +19,39 @@ from backend.models import HoneypotEventIn, normalize_utc_iso, utc_now_iso
 logger = logging.getLogger("hmg.engine")
 
 CORRELATION_WINDOW_SECONDS = 300
+MAX_WINDOW_EVENTS = 100
+INGEST_RATE_LIMIT_PER_SOURCE = 60
+INGEST_RATE_LIMIT_WINDOW_SECONDS = 60.0
+
+_INGEST_TIMESTAMPS: dict[str, list[float]] = {}
+_DROPPED_EVENTS_COUNT = 0
+
+
+def reset_ingest_rate_limiter() -> None:
+    """Clear per-source ingestion rate-limit buckets and dropped counter."""
+    global _DROPPED_EVENTS_COUNT
+    _INGEST_TIMESTAMPS.clear()
+    _DROPPED_EVENTS_COUNT = 0
+
+
+def get_dropped_events_count() -> int:
+    """Return total events dropped by per-source ingestion rate limiting."""
+    return _DROPPED_EVENTS_COUNT
+
+
+def check_ingest_rate_limit(source_ip: str) -> bool:
+    """Return True if ``source_ip`` may ingest an event; increment drop counter otherwise."""
+    global _DROPPED_EVENTS_COUNT
+    now = time.monotonic()
+    cutoff = now - INGEST_RATE_LIMIT_WINDOW_SECONDS
+    recent = [ts for ts in _INGEST_TIMESTAMPS.get(source_ip, []) if ts > cutoff]
+    if len(recent) >= INGEST_RATE_LIMIT_PER_SOURCE:
+        _INGEST_TIMESTAMPS[source_ip] = recent
+        _DROPPED_EVENTS_COUNT += 1
+        return False
+    recent.append(now)
+    _INGEST_TIMESTAMPS[source_ip] = recent
+    return True
 HTTP_SENSITIVE_PATHS = frozenset(
     {"/admin", "/login", "/.env", "/backup.sql", "/api/patients"}
 )
@@ -314,6 +349,7 @@ def build_owner_summary(
     triggered_rules: list[dict[str, Any]],
     status: str | None,
     risk_tier: str | None = None,
+    blocking_failed: bool = False,
 ) -> str:
     """Create a 1-2 sentence jargon-free summary using friendly device names."""
     device_name = resolve_friendly_name(source_ip)
@@ -348,7 +384,12 @@ def build_owner_summary(
 
     first_sentence = f"{device_name} {activity_phrase}."
 
-    if status == "auto_quarantined":
+    if blocking_failed:
+        second_sentence = (
+            f"Blocking failed because the firewall command returned an error. "
+            f"Please check the gateway and try Block again before it can reach {protected_name}."
+        )
+    elif status == "auto_quarantined":
         second_sentence = (
             f"HMG automatically stopped it from reaching {protected_name}. "
             "Use Undo if this activity was expected."
@@ -375,17 +416,20 @@ def build_owner_summary(
     return f"{first_sentence} {second_sentence}"
 
 
-def get_enforced_ips() -> set[str]:
-    """Return the set of IPv4 addresses currently enforced in nftables."""
+def get_enforced_ips() -> set[str] | None:
+    """Return enforced IPv4 addresses in nftables, or ``None`` if kernel query fails."""
     try:
         return {
             str(rule["ip"])
             for rule in get_active_rules()
             if rule.get("ip")
         }
+    except (subprocess.CalledProcessError, FileNotFoundError, PermissionError) as exc:
+        logger.warning("Failed to query live nftables enforcement state: %s", exc)
+        return None
     except Exception as exc:
         logger.warning("Failed to query live nftables enforcement state: %s", exc)
-        return set()
+        return None
 
 
 def build_replay_steps(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -427,6 +471,7 @@ def analyze_incident_events(
     source_ip: str,
     events: list[dict[str, Any]],
     status: str | None = None,
+    include_replay_steps: bool = True,
 ) -> dict[str, Any]:
     """Compute risk score, tier, breakdown, IOCs, MITRE tags, and owner summary."""
     risk_score, risk_breakdown = evaluate_risk(events)
@@ -437,7 +482,7 @@ def analyze_incident_events(
     owner_summary = build_owner_summary(
         source_ip, iocs, risk_breakdown, status, risk_tier=risk_tier
     )
-    return {
+    result: dict[str, Any] = {
         "friendly_name": friendly_name,
         "risk_score": risk_score,
         "risk_tier": risk_tier,
@@ -445,8 +490,10 @@ def analyze_incident_events(
         "mitre_tags": mitre_tags,
         "iocs": iocs,
         "owner_summary": owner_summary,
-        "replay_steps": build_replay_steps(events),
     }
+    if include_replay_steps:
+        result["replay_steps"] = build_replay_steps(events)
+    return result
 
 
 def _row_to_event_dict(row: Any) -> dict[str, Any]:
@@ -528,8 +575,9 @@ def process_event(
                   AND e.timestamp <= ?
                   AND (e.incident_id IS NULL OR i.status NOT IN ('released', 'dismissed'))
                 ORDER BY e.timestamp ASC, e.id ASC
+                LIMIT ?
                 """,
-                (event.source_ip, window_start_iso, event_ts),
+                (event.source_ip, window_start_iso, event_ts, MAX_WINDOW_EVENTS),
             ).fetchall()
             correlated_events = [_row_to_event_dict(r) for r in window_rows]
 
@@ -565,16 +613,30 @@ def process_event(
 
         incident_payload: dict[str, Any] | None = None
         quarantine_result: dict[str, Any] | None = None
+        blocking_failed = False
+
+        enforced_before = get_enforced_ips()
+        is_currently_enforced = (
+            event.source_ip in enforced_before
+            if enforced_before is not None
+            else False
+        )
+        should_attempt_quarantine = False
 
         # 3-tier policy: noise (0-39) is logged as an incident for Detective View,
         # filtered out when GET /api/incidents?view=owner is requested.
-        if open_incident is not None and open_incident["status"] in (
+        # If risk is high and auto_block is ON, always ensure enforcement when the
+        # IP is not currently in the live set (including after manual block expiry).
+        if risk_tier == "high" and auto_block and (
+            enforced_before is None or not is_currently_enforced
+        ):
+            target_status = "auto_quarantined"
+            should_attempt_quarantine = True
+        elif open_incident is not None and open_incident["status"] in (
             "auto_quarantined",
             "quarantined",
         ):
             target_status = open_incident["status"]
-        elif risk_tier == "high" and auto_block:
-            target_status = "auto_quarantined"
         else:
             target_status = "pending_approval"
 
@@ -589,18 +651,24 @@ def process_event(
             event.source_ip, iocs, risk_breakdown, target_status, risk_tier=risk_tier
         )
 
-        if target_status == "auto_quarantined":
+        if should_attempt_quarantine:
             try:
                 quarantine_result = quarantine_ip(
                     event.source_ip,
                     reason=owner_summary,
                 )
-            except ValueError as exc:
+            except (
+                ValueError,
+                subprocess.CalledProcessError,
+                FileNotFoundError,
+                PermissionError,
+            ) as exc:
                 logger.warning(
                     "Cannot auto-quarantine %s (%s); falling back to pending_approval",
                     event.source_ip,
                     exc,
                 )
+                blocking_failed = not isinstance(exc, ValueError)
                 target_status = "pending_approval"
                 owner_summary = build_owner_summary(
                     event.source_ip,
@@ -608,6 +676,19 @@ def process_event(
                     risk_breakdown,
                     target_status,
                     risk_tier=risk_tier,
+                    blocking_failed=blocking_failed,
+                )
+                append_audit(
+                    actor="system:auto-block",
+                    action="auto_quarantine_failed",
+                    payload={
+                        "ip": event.source_ip,
+                        "friendly_name": friendly_name,
+                        "risk_score": risk_score,
+                        "risk_tier": risk_tier,
+                        "error": str(exc),
+                    },
+                    db_path=db_path,
                 )
 
         conn2 = get_connection(db_path)
@@ -717,13 +798,19 @@ def process_event(
                 inc_row = conn2.execute(
                     "SELECT * FROM incidents WHERE id = ?", (incident_id,)
                 ).fetchone()
-                enforced_now = event.source_ip in get_enforced_ips()
+                enforced_after = get_enforced_ips()
+                enforced_now: bool | None = (
+                    event.source_ip in enforced_after
+                    if enforced_after is not None
+                    else None
+                )
                 incident_payload = {
                     "id": int(inc_row["id"]),
                     "source_ip": inc_row["source_ip"],
                     "friendly_name": friendly_name,
                     "status": inc_row["status"],
                     "enforced": enforced_now,
+                    "blocking_failed": blocking_failed,
                     "severity": inc_row["severity"],
                     "reason": owner_summary,
                     "event_count": int(inc_row["event_count"]),

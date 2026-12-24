@@ -1,10 +1,11 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import {
   deriveProtocolTags,
   formatUtcTime,
   getRiskTierMeta,
   getStatusMeta,
 } from '../api'
+import { buildTopologyModel } from '../topology/buildTopologyModel'
 import AuditPanel from './AuditPanel'
 import FirewallPanel from './FirewallPanel'
 import IncidentInspector from './IncidentInspector'
@@ -257,7 +258,15 @@ export default function DetectiveView({
   const [selectedProtocol, setSelectedProtocol] = useState(null)
   const [replayState, setReplayState] = useState(null)
 
-  const blockedCount = (firewallState?.elements || firewallState?.rules || []).length
+  const firewallRules = useMemo(
+    () => firewallState?.elements || firewallState?.rules || [],
+    [firewallState],
+  )
+  const topologyModel = useMemo(
+    () => buildTopologyModel({ devices, incidents, firewallRules }),
+    [devices, incidents, firewallRules],
+  )
+  const blockedCount = firewallRules.length
   const highCount = incidents.filter((inc) => inc.risk_tier === 'high').length
   const mediumCount = incidents.filter((inc) => inc.risk_tier === 'medium').length
 
@@ -310,7 +319,7 @@ export default function DetectiveView({
                 Discovered Devices
               </div>
               <div className="text-lg font-semibold">
-                <SlidingNumber value={devices.length} />
+                <SlidingNumber value={topologyModel.hosts.length} />
               </div>
             </div>
           </section>

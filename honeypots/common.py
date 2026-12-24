@@ -84,33 +84,47 @@ def sanitize_details(
     obj: Any,
     max_depth: int = 4,
     max_str_len: int = 256,
+    max_items: int = 50,
 ) -> Any:
-    """Recursively redact secret-like keys and truncate oversized strings."""
+    """Recursively redact secret-like keys and cap depth, collection, and string sizes."""
     if max_depth <= 0 and isinstance(obj, (dict, list, tuple)):
         return "[TRUNCATED]"
 
     if isinstance(obj, dict):
         cleaned: dict[str, Any] = {}
-        for k, v in obj.items():
-            key_str = str(k)
+        for idx, (k, v) in enumerate(obj.items()):
+            if idx >= max_items:
+                break
+            key_str = str(k)[:64]
             if key_str in ("password_redacted", "password_length"):
                 cleaned[key_str] = v
             elif key_str.lower() == "credentials" and isinstance(v, dict):
                 cleaned[key_str] = sanitize_details(
-                    v, max_depth=max_depth - 1, max_str_len=max_str_len
+                    v,
+                    max_depth=max_depth - 1,
+                    max_str_len=max_str_len,
+                    max_items=max_items,
                 )
             elif _is_sensitive_key(key_str):
                 cleaned[key_str] = "[REDACTED]"
             else:
                 cleaned[key_str] = sanitize_details(
-                    v, max_depth=max_depth - 1, max_str_len=max_str_len
+                    v,
+                    max_depth=max_depth - 1,
+                    max_str_len=max_str_len,
+                    max_items=max_items,
                 )
         return cleaned
 
     if isinstance(obj, (list, tuple)):
         return [
-            sanitize_details(item, max_depth=max_depth - 1, max_str_len=max_str_len)
-            for item in obj
+            sanitize_details(
+                item,
+                max_depth=max_depth - 1,
+                max_str_len=max_str_len,
+                max_items=max_items,
+            )
+            for item in obj[:max_items]
         ]
 
     if isinstance(obj, str):

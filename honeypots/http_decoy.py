@@ -89,12 +89,16 @@ def _redact_credentials(data: dict[str, Any]) -> dict[str, Any]:
     return redacted
 
 
+MAX_BODY_BYTES = 4096
+MAX_QUERY_KEYS = 20
+
+
 def _extract_credentials(raw_body: bytes, content_type: str) -> dict[str, Any]:
-    """Safely extract synthetic credentials or payload fields from a request body."""
+    """Safely extract structured fields; never persist raw text or malformed JSON."""
     if not raw_body:
         return {}
 
-    text = raw_body[:2048].decode("utf-8", errors="replace")
+    text = raw_body[:MAX_BODY_BYTES].decode("utf-8", errors="replace")
     lowered_ct = content_type.lower()
 
     if "application/json" in lowered_ct:
@@ -104,14 +108,14 @@ def _extract_credentials(raw_body: bytes, content_type: str) -> dict[str, Any]:
                 return common.sanitize_details(_redact_credentials(parsed))
             return {"json_body": common.sanitize_details(parsed)}
         except json.JSONDecodeError:
-            return {"raw_body_redacted": True, "body_length": len(raw_body)}
+            return {}
 
     if "application/x-www-form-urlencoded" in lowered_ct:
         parsed_qs = parse_qs(text, keep_blank_values=True)
         extracted = {k: v[0] if len(v) == 1 else v for k, v in parsed_qs.items()}
         return common.sanitize_details(_redact_credentials(extracted))
 
-    return {"raw_body_redacted": True, "body_length": len(raw_body)}
+    return {}
 
 
 def create_http_decoy_app(
@@ -170,23 +174,24 @@ def create_http_decoy_app(
         methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
     )
     async def catch_all(request: Request, full_path: str = "") -> Response:
-        path = "/" + full_path.lstrip("/") if full_path else "/"
+        path = ("/" + full_path.lstrip("/") if full_path else "/")[:256]
         method = request.method.upper()
         client_host = request.client.host if request.client else "unknown"
         client_port = request.client.port if request.client else None
-        user_agent = request.headers.get("user-agent", "")
-        query_params = common.sanitize_details(dict(request.query_params))
+        user_agent = request.headers.get("user-agent", "")[:256]
+        query_param_keys = [
+            str(k)[:64] for k in list(request.query_params.keys())[:MAX_QUERY_KEYS]
+        ]
 
+        content_type = request.headers.get("content-type", "")
         raw_body = await request.body()
-        credentials = _extract_credentials(
-            raw_body, request.headers.get("content-type", "")
-        )
+        credentials = _extract_credentials(raw_body, content_type)
 
         response = _build_response(method, path)
 
-        has_creds = bool(credentials) and method in {"POST", "PUT", "PATCH"}
+        has_body = len(raw_body) > 0 and method in {"POST", "PUT", "PATCH"}
         is_sensitive = path in SENSITIVE_PATHS
-        if has_creds:
+        if has_body or (bool(credentials) and method in {"POST", "PUT", "PATCH"}):
             event_type = "http_credential_probe"
             severity = "critical"
         elif is_sensitive:
@@ -199,10 +204,17 @@ def create_http_decoy_app(
         details: dict[str, Any] = {
             "method": method,
             "path": path,
-            "query_params": query_params,
+            "query_param_keys": query_param_keys,
             "user_agent": user_agent,
             "status_code": response.status_code,
         }
+        if raw_body:
+            details["body_meta"] = {
+                "content_type": (
+                    content_type.split(";", 1)[0].strip().lower()[:64] or "unknown"
+                ),
+                "body_length": len(raw_body),
+            }
         if credentials:
             details["credentials"] = credentials
 

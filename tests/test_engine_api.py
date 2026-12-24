@@ -30,6 +30,7 @@ from backend.containment import (
 )
 from backend.db import init_db, verify_audit_chain
 from backend.devices import lookup_mac_address, resolve_friendly_name
+from backend import engine as engine_module
 from backend import main as main_module
 from backend.main import app, reset_login_rate_limiter, reset_ws_tickets
 
@@ -54,12 +55,16 @@ def api_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     reset_dry_run_rules()
     reset_login_rate_limiter()
     reset_ws_tickets()
+    engine_module.reset_ingest_rate_limiter()
+    main_module.reset_health_audit_cache()
     init_db()
     with TestClient(app) as client:
         yield client
     reset_dry_run_rules()
     reset_login_rate_limiter()
     reset_ws_tickets()
+    engine_module.reset_ingest_rate_limiter()
+    main_module.reset_health_audit_cache()
 
 
 def test_auth_and_rbac_enforcement(api_client: TestClient) -> None:
@@ -570,6 +575,8 @@ def test_settings_disable_auto_block_keeps_high_risk_pending_and_ws(
     )
 
     inc_id = q_resp.json()["incident"]["id"]
+    # Release active kernel block first (dismissing an enforced host returns 409)
+    assert api_client.post("/api/release/10.10.10.20", headers=owner_headers).status_code == 200
     dismiss_resp = api_client.post(
         f"/api/incidents/{inc_id}/dismiss", headers=owner_headers
     )
@@ -1011,6 +1018,270 @@ def test_protection_audit_actors_for_owner_and_analyst(
         "owner:clinic-staff",
     ]
     assert verify_audit_chain()["valid"] is True
+
+
+def test_nft_failure_during_auto_block_manual_block_and_get_enforced_ips(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend import engine as engine_module
+
+    owner_headers = _login_headers(api_client, pin="1234")
+    analyst_headers = _login_headers(
+        api_client, username="analyst", password="hmg-analyst-2026"
+    )
+
+    def _raise_nft_error(*args: Any, **kwargs: Any) -> Any:
+        raise subprocess.CalledProcessError(
+            1, ["sudo", "-n", "nft"], stderr="permission denied"
+        )
+
+    # 1. get_enforced_ips() must return None on kernel query failure (not empty set)
+    monkeypatch.setattr(engine_module, "get_active_rules", _raise_nft_error)
+    assert engine_module.get_enforced_ips() is None
+
+    # 2. Auto-block failure must NOT return 500 or drop the incident score
+    monkeypatch.setattr(engine_module, "quarantine_ip", _raise_nft_error)
+    api_client.post(
+        "/api/events",
+        headers=INGEST_HEADERS,
+        json={
+            "source_ip": "10.10.10.10",
+            "source_port": 54001,
+            "target_ip": "10.10.10.1",
+            "target_port": 2222,
+            "honeypot_service": "ssh_decoy",
+            "event_type": "ssh_login_attempt",
+            "details": {"username": "root", "session_id": "nft-fail-1"},
+            "timestamp": "2026-12-24T09:00:00Z",
+        },
+    )
+    high_resp = api_client.post(
+        "/api/events",
+        headers=INGEST_HEADERS,
+        json={
+            "source_ip": "10.10.10.10",
+            "source_port": 54001,
+            "target_ip": "10.10.10.1",
+            "target_port": 2222,
+            "honeypot_service": "ssh_decoy",
+            "event_type": "ssh_command",
+            "details": {
+                "username": "root",
+                "command": "cat /etc/passwd",
+                "session_id": "nft-fail-1",
+            },
+            "timestamp": "2026-12-24T09:00:10Z",
+        },
+    )
+    assert high_resp.status_code == 201
+    inc = high_resp.json()["incident"]
+    assert inc["risk_score"] == 80
+    assert inc["status"] == "pending_approval"
+    assert inc["enforced"] is None
+    assert "Blocking failed" in inc["owner_summary"]
+    assert inc.get("blocking_failed") is True
+
+    audit_rows = api_client.get("/api/audit", headers=analyst_headers).json()
+    assert any(r["action"] == "auto_quarantine_failed" for r in audit_rows)
+
+    # 3. Manual block & release catch nft errors gracefully (503, not 500)
+    monkeypatch.setattr(main_module, "quarantine_ip", _raise_nft_error)
+    monkeypatch.setattr(main_module, "release_ip", _raise_nft_error)
+    manual_block = api_client.post("/api/quarantine/10.10.10.10", headers=owner_headers)
+    assert manual_block.status_code == 503
+    assert "Blocking failed" in manual_block.json()["detail"]
+
+    manual_rel = api_client.post("/api/release/10.10.10.10", headers=owner_headers)
+    assert manual_rel.status_code == 503
+    assert "Release failed" in manual_rel.json()["detail"]
+
+    assert verify_audit_chain()["valid"] is True
+
+
+def test_reblock_after_manual_block_expiry_on_new_high_risk_attack(
+    api_client: TestClient,
+) -> None:
+    owner_headers = _login_headers(api_client, pin="1234")
+
+    # Manually block 10.10.10.10
+    q_resp = api_client.post("/api/quarantine/10.10.10.10", headers=owner_headers)
+    assert q_resp.status_code == 200
+    assert q_resp.json()["incident"]["status"] == "quarantined"
+    assert q_resp.json()["incident"]["enforced"] is True
+
+    # Simulate 1h kernel TTL expiry with no new activity: must NOT auto re-block
+    reset_dry_run_rules()
+    assert get_active_rules() == []
+    check = api_client.get(
+        f"/api/incidents/{q_resp.json()['incident']['id']}", headers=owner_headers
+    ).json()
+    assert check["status"] == "quarantined"
+    assert check["enforced"] is False
+    assert get_active_rules() == []
+
+    # New high-risk attack with auto-block ON MUST re-block the expired host
+    api_client.post(
+        "/api/events",
+        headers=INGEST_HEADERS,
+        json={
+            "source_ip": "10.10.10.10",
+            "source_port": 55001,
+            "target_ip": "10.10.10.1",
+            "target_port": 2222,
+            "honeypot_service": "ssh_decoy",
+            "event_type": "ssh_login_attempt",
+            "details": {"username": "root", "session_id": "reblock-1"},
+            "timestamp": "2026-12-24T10:00:00Z",
+        },
+    )
+    attack = api_client.post(
+        "/api/events",
+        headers=INGEST_HEADERS,
+        json={
+            "source_ip": "10.10.10.10",
+            "source_port": 55001,
+            "target_ip": "10.10.10.1",
+            "target_port": 2222,
+            "honeypot_service": "ssh_decoy",
+            "event_type": "ssh_command",
+            "details": {
+                "username": "root",
+                "command": "cat /etc/passwd",
+                "session_id": "reblock-1",
+            },
+            "timestamp": "2026-12-24T10:00:15Z",
+        },
+    )
+    assert attack.status_code == 201
+    assert attack.json()["incident"]["enforced"] is True
+    assert any(r["ip"] == "10.10.10.10" for r in get_active_rules())
+
+
+def test_dismiss_rejects_409_while_enforced_and_succeeds_after_release(
+    api_client: TestClient,
+) -> None:
+    owner_headers = _login_headers(api_client, pin="1234")
+
+    # High-risk attack -> auto_quarantined & enforced
+    api_client.post(
+        "/api/events",
+        headers=INGEST_HEADERS,
+        json={
+            "source_ip": "10.10.10.10",
+            "source_port": 56001,
+            "target_ip": "10.10.10.1",
+            "target_port": 2222,
+            "honeypot_service": "ssh_decoy",
+            "event_type": "ssh_login_attempt",
+            "details": {"username": "root", "session_id": "dsm-1"},
+            "timestamp": "2026-12-24T11:00:00Z",
+        },
+    )
+    attack = api_client.post(
+        "/api/events",
+        headers=INGEST_HEADERS,
+        json={
+            "source_ip": "10.10.10.10",
+            "source_port": 56001,
+            "target_ip": "10.10.10.1",
+            "target_port": 2222,
+            "honeypot_service": "ssh_decoy",
+            "event_type": "ssh_command",
+            "details": {
+                "username": "root",
+                "command": "cat /etc/passwd",
+                "session_id": "dsm-1",
+            },
+            "timestamp": "2026-12-24T11:00:10Z",
+        },
+    )
+    inc_id = attack.json()["incident"]["id"]
+    assert attack.json()["incident"]["enforced"] is True
+
+    # Dismiss MUST be rejected with 409 while kernel block is active
+    blocked_dismiss = api_client.post(
+        f"/api/incidents/{inc_id}/dismiss", headers=owner_headers
+    )
+    assert blocked_dismiss.status_code == 409
+    assert "Unblock device before dismissing" in blocked_dismiss.json()["detail"]
+
+    # After release, dismiss MUST succeed with 200
+    rel = api_client.post("/api/release/10.10.10.10", headers=owner_headers)
+    assert rel.status_code == 200
+    ok_dismiss = api_client.post(
+        f"/api/incidents/{inc_id}/dismiss", headers=owner_headers
+    )
+    assert ok_dismiss.status_code == 200
+    assert ok_dismiss.json()["status"] == "dismissed"
+
+
+def test_incident_list_omits_replay_steps_and_burst_is_capped(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend import engine as engine_module
+
+    analyst_headers = _login_headers(
+        api_client, username="analyst", password="hmg-analyst-2026"
+    )
+    engine_module.reset_ingest_rate_limiter()
+    monkeypatch.setattr(engine_module, "INGEST_RATE_LIMIT_PER_SOURCE", 5)
+
+    statuses: list[int] = []
+    for i in range(10):
+        resp = api_client.post(
+            "/api/events",
+            headers=INGEST_HEADERS,
+            json={
+                "source_ip": "10.10.10.33",
+                "source_port": 57000 + i,
+                "target_ip": "10.10.10.1",
+                "target_port": 8088,
+                "honeypot_service": "http_decoy",
+                "event_type": "http_probe",
+                "details": {"method": "GET", "path": "/"},
+            },
+        )
+        statuses.append(resp.status_code)
+
+    assert statuses.count(201) == 5
+    assert statuses.count(429) == 5
+    assert engine_module.get_dropped_events_count() == 5
+
+    inc_list = api_client.get("/api/incidents", headers=analyst_headers).json()
+    assert len(inc_list) >= 1
+    assert "replay_steps" not in inc_list[0]
+
+    inc_detail = api_client.get(
+        f"/api/incidents/{inc_list[0]['id']}", headers=analyst_headers
+    ).json()
+    assert "replay_steps" in inc_detail
+    assert isinstance(inc_detail["replay_steps"], list)
+
+
+def test_health_endpoint_caches_audit_verification(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+    real_verify = main_module.verify_audit_chain
+
+    def _counting_verify(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return real_verify(*args, **kwargs)
+
+    monkeypatch.setattr(main_module, "verify_audit_chain", _counting_verify)
+    main_module.reset_health_audit_cache()
+
+    for _ in range(5):
+        resp = api_client.get("/api/health")
+        assert resp.status_code == 200
+        assert resp.json()["audit_valid"] is True
+
+    # Must verify once and serve subsequent /api/health calls from cache
+    assert calls == 1
 
 
 

@@ -344,7 +344,7 @@ export default function LoginScreen({ onAuthenticated }) {
             color: 'var(--hmg-text-muted)',
           }}
         >
-          <span>DPDP Act 2023 · Local-Only</span>
+          <span>Local-only · No trackers</span>
           <span>Zero Cookies</span>
         </div>
       </motion.div>

@@ -1,18 +1,20 @@
-# HMG 3.0 — Automated Honeypot Microsegmentation Gateway
+# HMG 3.0 — Deception-Driven Threat Detection & Server Quarantine Gateway
 
 ![CI](https://github.com/Sidhazzzzzz/HMG-3.0/actions/workflows/ci.yml/badge.svg)
 
-HMG 3.0 is a deception-driven threat detection and `nftables` server-quarantine gateway for small offices and clinics. It pairs four async decoy services with a 3-tier risk engine, atomic kernel quarantine sets, a tamper-evident SHA-256 audit log, and a dual-role React console (Clinic Owner View + SOC Analyst View with interactive 2D and procedural 3D topologies).
+`Python 3 · FastAPI · AsyncIO · Linux nftables · SQLite · React 19 · Three.js`
 
-`Python 3 · FastAPI · AsyncIO · Linux nftables · SQLite · React 19 · Tailwind v4 · Three.js`
+[Architecture](#architecture) · [Live Console](#live-console) · [Benchmarks](#benchmarks) · [Threat Model](#threat-model--honest-limitations) · [Quickstart](#quickstart)
 
-![HMG 3.0 SOC Analyst 3D Topology](docs/images/analyst-3d.png)
+Small offices and clinics run unsegmented flat LANs where one compromised workstation can reach billing or patient servers directly. HMG 3.0 places four async decoy sensors on the LAN gateway, scores multi-protocol probes in a 5-minute window, and isolates offending IPv4 hosts from the protected server via atomic Linux `nftables` timeout sets.
 
-## Interface & Live Containment Showcase
+![SOC Analyst 3D Topology](docs/images/analyst-3d.png)
 
-| Clinic Owner View (Light Mode 3D Shield & Bypass Lane) | Protected MedCare Clinic Portal (Post-Quarantine Block) |
+## Live Console
+
+| Clinic Owner View (Light Mode 3D Shield) | MedCare Clinic Portal (Post-Quarantine Block) |
 | --- | --- |
-| ![Clinic Owner View Light Mode 3D Shield](docs/images/owner-light.png) | ![MedCare Clinic Portal Disconnected and Blocked](docs/images/clinic-blocked.png) |
+| ![Clinic Owner View Light Mode](docs/images/owner-light.png) | ![MedCare Clinic Portal Blocked](docs/images/clinic-blocked.png) |
 
 ## Architecture
 
@@ -24,126 +26,140 @@ flowchart LR
   end
 
   subgraph GW["HMG Gateway (10.10.10.1)"]
-    DECOYS["4 Async Decoys (HTTP :8088, SSH :2222, SMB :4450, Redis :6379)"]
-    API["FastAPI (:8000) + Risk Engine + React Console"]
+    DECOYS["4 Async Decoys (8088 / 2222 / 4450 / 6379)"]
+    API["FastAPI (:8000) + Risk Engine"]
     DB["SQLite SHA-256 Audit Chain"]
     NFT["inet hmg_guard @quarantined_ips (1h TTL)"]
   end
 
   subgraph PROT["Protected Zone (10.10.20.0/24)"]
-    BILL["MedCare Clinic Billing Server (10.10.20.50:8080)"]
+    BILL["MedCare Clinic Portal (10.10.20.50:8080)"]
   end
 
   FD -->|"Allowed bypass"| BILL
-  AT -->|"Probe / lateral movement"| DECOYS
+  AT -->|"Probes / lateral movement"| DECOYS
   DECOYS -->|"Loopback POST /api/events"| API
   API --> DB
   API -->|"Score >= 70"| NFT
-  NFT -.->|"Hard DROP (quarantined IPs)"| BILL
+  NFT -.->|"DROP (quarantined IPs)"| BILL
 ```
 
-- **Decoys remain reachable after quarantine** by design so HMG keeps capturing attacker activity while dropping access to `10.10.20.50` and management console ports `{8000, 5173}`.
-- **3-tier risk engine** (5-minute correlation window, multi-protocol lateral-movement bonus, MITRE ATT&CK v20.1 tags):
-  - `noise` (`0–39`): recorded in SQLite and Analyst View; hidden from Owner View.
-  - `medium` (`40–69`): `pending_approval` with plain-English owner summary (`Block` / `Dismiss`).
-  - `high` (`70–100`): `auto_quarantined` when Automatic Blocking is enabled.
+- **`noise` (`0–39`):** Logged in SQLite and Analyst View; filtered out of Owner View.
+- **`medium` (`40–69`):** Marked `pending_approval` with a plain-English summary (`Block` / `Dismiss`).
+- **`high` (`70–100`):** Auto-quarantined in `inet hmg_guard @quarantined_ips` when Automatic Blocking is enabled; decoys remain reachable to keep capturing attacker behavior.
 
-## Security & Hardening
+<details>
+<summary><strong>Security &amp; Hardening Controls (click to expand)</strong></summary>
 
-- **Fail-closed startup:** When `HMG_ALLOW_DEV_DEFAULTS=1` is not set, startup refuses missing or public default values for `HMG_OWNER_PIN`, `HMG_ANALYST_PASSWORD`, and `HMG_INGEST_KEY`, missing or short `HMG_AUTH_SECRET` (`< 16` chars), and `HMG_AUTH_DISABLED=1`.
-- **RBAC & single-use WebSocket tickets:** HS256 bearer auth with `owner` (PIN) and `analyst` (credentials) roles enforced via `require_operator` / `require_analyst` (`POST /api/protection` requires Owner PIN to disable; analysts toggle directly with `actor=analyst:...`). Clients request a 30-second single-use ticket from `POST /api/ws-ticket` and connect to `/ws?ticket=...`—JWTs are never placed in WebSocket URLs, and missing, legacy `?token=`, expired, or reused tickets are closed with code `1008`.
-- **Recursive telemetry sanitization:** Shared `sanitize_details()` in `honeypots/common.py` recursively redacts sensitive keys (`password`, `passwd`, `pwd`, `secret`, `token`, `api_key`, `authorization`, `access_token`, `client_secret`, `credential`) across nested dicts/lists and truncates oversized strings for all four decoys; `http_decoy.py` also sanitizes query params and replaces raw unparsed bodies with redacted byte counts.
-- **Loopback ingestion & rate limiting:** `POST /api/events` requires both `X-HMG-Ingest-Key` and a loopback peer (`127.0.0.1` / `::1`). Login and owner auto-block disable confirmation enforce 5 failures / 60s strictly per `request.client.host` (run Uvicorn with `--no-proxy-headers`).
-- **Tamper-evident audit & DPDP 2023 posture:** Append-only SQLite `audit_log` protected by `BEFORE UPDATE` / `BEFORE DELETE` triggers and SHA-256 hash chaining (`GET /api/audit/verify`). All storage stays local with zero third-party trackers, CDNs, or cookies (`sessionStorage` JWT only).
+- **Fail-closed startup:** Outside `HMG_ALLOW_DEV_DEFAULTS=1`, startup refuses `HMG_AUTH_DISABLED=1`, default values, or short secrets (`HMG_OWNER_PIN >= 6`, `HMG_ANALYST_PASSWORD >= 12`, `HMG_INGEST_KEY >= 12`, `HMG_AUTH_SECRET >= 16`).
+- **RBAC policy:** HS256 bearer tokens with `owner` (PIN) and `analyst` (credentials) roles enforced via `require_operator` / `require_analyst`. Turning off auto-blocking via `POST /api/protection` requires the Owner PIN for `owner`; analysts toggle directly with `actor=analyst:...`.
+- **Single-use WebSocket tickets:** `POST /api/ws-ticket` issues 30s single-use tickets for `/ws?ticket=...`. JWTs never appear in WebSocket URLs; missing, legacy `?token=`, expired, or reused tickets close with code `1008`.
+- **Recursive telemetry sanitization:** `sanitize_details()` in `honeypots/common.py` redacts nested credential/token keys and caps depth (`4`), collection items (`50`), and string length (`256`). HTTP skips raw `text/plain`/malformed JSON bodies and query values; Redis logs command name and `arg_count` only; SSH redacts inline credentials (`-p`, `--password`, `Bearer`, `token=`); SMB records protocol, byte count, and known share names only.
+- **Loopback ingestion & flood caps:** `POST /api/events` requires both `X-HMG-Ingest-Key` and a loopback peer (`127.0.0.1` / `::1`), with per-source rate limiting (`60/60s`, tracked via `dropped_events`), a 100-event correlation window cap, and `asyncio.to_thread` offloading for blocking `nft` and SQLite work. `GET /api/incidents` omits `replay_steps` (returned only on `GET /api/incidents/{id}`).
+- **Cached health & active-block guards:** `/api/health` caches `verify_audit_chain()` status (60s TTL, warmed at startup, refreshed on `GET /api/audit/verify`). Dismissing an actively enforced incident returns `409 Conflict`, and firewall failures return explicit `pending_approval` (`blocking_failed: true`), `enforced: null`, or `503` without `500` crashes.
+- **No-spoof login rate limit:** `POST /api/auth/login` and owner auto-block disable confirmation cap failures at `5/60s` strictly per `request.client.host` (run Uvicorn with `--no-proxy-headers`).
 
-## Threat Model & Honest Limitations
-
-- **Targeted server quarantine, not full L2 isolation:** HMG adds offending `10.10.10.0/24` hosts (excluding `10.10.10.1`, `10.10.20.1`, `10.10.20.50`) to `inet hmg_guard` `@quarantined_ips`, dropping forwarded traffic to `10.10.20.50` and management console ports `{8000, 5173}`. It does not block Layer-2 peer-to-peer traffic between two hosts on the same LAN subnet without switch-level 802.1X/PVLAN enforcement.
-- **1-hour default TTL:** Rules expire automatically via `flags timeout; timeout 1h`. The console queries live kernel state (`enforced: true/false`) and marks expired blocks as `Block ended` / `ENDED`.
-- **Single-node in-memory state:** Login rate limits, WebSocket tickets, and active WebSocket connections live in memory inside a single FastAPI worker.
-- **Local tamper-evident chain vs. external KMS:** SQLite triggers and SHA-256 chaining detect local tampering via `verify_audit_chain()`, but do not replace an off-box WORM sink or external KMS-signed ledger against a host root compromise.
+</details>
 
 ## Benchmarks
 
-| Mode | Runs + Benign | Trigger-to-Enforcement (ms) — min | p50 | p95 | max | Blocks Enforced | False Positives |
-| --- | --- | ---: | ---: | ---: | ---: | --- | --- |
-| **Live Kernel (`nftables` Linux netns)** | `runs=30, benign=20` | `201.40 ms` | `270.50 ms` | `344.09 ms` | `631.89 ms` | `30/30` (`missed=0`) | `0/20` (`0.00%`) |
-| **Dry-Run (`--dry-run`, in-memory set)** | `runs=10, benign=20` | `10.43 ms` | `14.28 ms` | `17.25 ms` | `17.25 ms` | `10/10` (`missed=0`) | `0/20` (`0.00%`) |
+Results from a **100-run sequential Linux namespace lab benchmark** (`Linux 7.0.0-48-generic`, `nftables v1.1.6`) with rotated source IPs (`10.10.10.100–10.10.10.199`), pre-block assertions before each timer start, and expanded benign decoy traffic. Raw per-run rows are recorded in [benchmark_results.csv](benchmark_results.csv).
 
-The ~220 ms gap between dry-run and live enforcement comes from spawning `sudo -n nft add element` as a subprocess plus the SQLite `BEGIN IMMEDIATE` SHA-256 audit-chain commit inside a VirtualBox VM; switching to `libnftables` bindings is a future sub-50 ms optimization.
+| Mode | Runs + Benign | `trigger_to_block_ms` min | p50 | p95 | max | Blocks Enforced | False Positives |
+| --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+| **Live Kernel (`nftables` Linux netns)** | `runs=100, benign=20` | `226.66 ms` | `311.13 ms` | `381.76 ms` | `419.20 ms` | `100/100` (`missed=0`) | `0/20` (`0.00%`) |
+| **Dry-Run (`--dry-run`, in-memory set)** | `runs=30, benign=20` | `7.33 ms` | `12.90 ms` | `14.37 ms` | `16.37 ms` | `30/30` (`missed=0`) | `0/20` (`0.00%`) |
+
+<details>
+<summary><strong>Tool Compatibility Verification Commands (click to expand)</strong></summary>
+
+```bash
+# Run from the attacker namespace against the 4 decoys on 10.10.10.1
+sudo ip netns exec attacker nmap -sT -Pn -p 8088,2222,4450,6379 10.10.10.1
+sudo ip netns exec attacker hydra -l root -p test123 -s 2222 ssh://10.10.10.1
+sudo ip netns exec attacker smbclient //10.10.10.1/Billing -p 4450 -N
+sudo ip netns exec attacker redis-cli -h 10.10.10.1 -p 6379 INFO
+```
+
+</details>
+
+## Threat Model & Honest Limitations
+
+- **Server quarantine, not full L2 isolation:** `inet hmg_guard` drops forwarded traffic to `10.10.20.50` and console ports `{8000, 5173}` from quarantined IPs. Direct Layer-2 peer-to-peer traffic between hosts on `10.10.10.0/24` is not blocked without switch-level 802.1X/PVLAN support.
+- **IP-based blocking limitations:** A device that changes its IP address escapes an IP-based block; a LAN host spoofing another IP could trigger a block against a legitimate PC.
+- **Decoy-dependent detection:** Detection requires touching a decoy; direct attacks against `10.10.20.50` bypass decoys.
+- **Non-standard decoy ports:** Decoys listen on `8088`, `2222`, `4450`, and `6379`, so scans limited to `80/22/445` miss them.
+- **1-hour default TTL:** Rules expire automatically via `flags timeout; timeout 1h`. Expired blocks surface as `Block ended` / `ENDED` and re-block only on a new high-risk event while auto-blocking is enabled.
+- **Single-node in-memory state:** Login rate limits, WebSocket tickets, ingestion buckets, and active WebSocket clients live in memory inside a single FastAPI worker.
+- **Demo clinic portal scope:** The MedCare billing portal has no login and uses synthetic data.
+- **Tamper-evident, not tamper-proof audit log:** The SQLite SHA-256 hash chain detects accidental or naive edits via triggers and `verify_audit_chain()`, but a privileged local attacker with DB write access can rewrite it.
 
 ## Quickstart
 
-### 1. Local Development (Vite Proxy + FastAPI)
+### 1. Clean Install
 
 ```bash
-# Terminal 1: Backend (dev defaults + dry-run nftables)
+python3 -m venv venv && venv/bin/pip install -r requirements.txt
+(cd frontend && npm ci)
+```
+
+### 2. Local Dev (Vite Proxy + Dry-Run)
+
+```bash
+# Terminal 1: Backend (dev defaults + in-memory nftables simulation)
 HMG_ALLOW_DEV_DEFAULTS=1 HMG_NFT_DRY_RUN=1 \
   venv/bin/uvicorn backend.main:app --host 127.0.0.1 --port 8000 --no-proxy-headers
 
 # Terminal 2: Frontend dev server (proxies /api and /ws to 127.0.0.1:8000)
-cd frontend && npm ci && npm run dev
+cd frontend && npm run dev
 ```
 
-### 2. Single-Process Production / LAN Serving
+### 3. Production LAN (`--host 0.0.0.0` + `setup_lab.sh`)
 
-When `frontend/dist` exists, FastAPI serves `/assets` and the SPA fallback for non-`/api`, non-`/ws` routes:
-
-```bash
-cd frontend && npm ci && npm run build && cd ..
-
-export HMG_OWNER_PIN="<strong-pin>"
-export HMG_ANALYST_PASSWORD="<strong-password>"
-export HMG_INGEST_KEY="<strong-random-key>"
-export HMG_AUTH_SECRET="<strong-hmac-secret-at-least-16-chars>"
-
-venv/bin/uvicorn backend.main:app --host 10.10.10.1 --port 8000 --no-proxy-headers
-```
-
-### 3. Live Linux Namespace Lab Demo
+FastAPI serves `frontend/dist` directly on non-`/api`, non-`/ws` routes. Bind to `0.0.0.0` so local decoys can post to loopback `127.0.0.1:8000`; `setup_lab.sh` drops non-`lo`/`br-lan` traffic to port `8000`.
 
 ```bash
-# Create LAN / Protected namespaces and inet hmg_guard table (idempotent)
+(cd frontend && npm run build)
 sudo bash setup_lab.sh
 
-# Start MedCare Clinic Billing Server on 10.10.20.50:8080
+export HMG_OWNER_PIN="<6+-char-pin>"
+export HMG_ANALYST_PASSWORD="<12+-char-password>"
+export HMG_INGEST_KEY="<12+-char-random-key>"
+export HMG_AUTH_SECRET="<16+-char-hmac-secret>"
+
+# Start services in separate terminals
+venv/bin/uvicorn backend.main:app --host 0.0.0.0 --port 8000 --no-proxy-headers
 sudo ip netns exec protected venv/bin/python3 protected_portal/server.py
+HMG_INGEST_KEY="$HMG_INGEST_KEY" venv/bin/python3 honeypots/run_all.py
 
-# Start all 4 decoys bound to 10.10.10.1
-HMG_INGEST_KEY="<strong-random-key>" venv/bin/python3 honeypots/run_all.py
-
-# Run autonomous 5-stage worm simulation (use --fast for 0.2s delays)
+# Run autonomous 5-stage attack demo
 sudo ip netns exec attacker venv/bin/python3 scripts/worm_attack.py
 ```
 
-### Environment Variables
-
-| Variable | Purpose |
-| --- | --- |
-| `HMG_OWNER_PIN` | Required Clinic Owner PIN in production (non-default). |
-| `HMG_ANALYST_USER` | Analyst username (default: `analyst`). |
-| `HMG_ANALYST_PASSWORD` | Required SOC Analyst password in production (non-default). |
-| `HMG_INGEST_KEY` | Required shared secret for `X-HMG-Ingest-Key` on loopback `/api/events`. |
-| `HMG_AUTH_SECRET` | Required HMAC-SHA256 signing secret in production (at least 16 characters; ephemeral fallback only when `HMG_ALLOW_DEV_DEFAULTS=1`). |
-| `HMG_AUTH_DISABLED` | Must remain unset/`false` in production (refused without `HMG_ALLOW_DEV_DEFAULTS=1`). |
-| `HMG_ALLOW_DEV_DEFAULTS` | Set `1` **only** for local dev, testing, and CI. |
-| `HMG_NFT_DRY_RUN` | Set `1` to simulate `nftables` set operations in memory. |
-| `HMG_DB_PATH` | SQLite database path (default: `hmg.db`). |
-| `HMG_WEBHOOK_URL` | Optional outbound webhook URL (`medium`/`high` alerts only). |
-| `HMG_TELEGRAM_BOT_TOKEN` / `HMG_TELEGRAM_CHAT_ID` | Optional outbound Telegram alert config (`medium`/`high` alerts only). |
-
-## Verification & Benchmark Commands
+### 4. Tests & Benchmarks
 
 ```bash
-# Backend unit & API tests
 HMG_ALLOW_DEV_DEFAULTS=1 venv/bin/pytest -v
-
-# Frontend lint, tests & production build
-cd frontend && npm run lint && npm test && npm run build
-
-# Reproducible Trigger-to-Enforcement benchmark (dry-run / CI, default 30 runs)
+(cd frontend && npm run lint && npm test && npm run build)
 HMG_ALLOW_DEV_DEFAULTS=1 venv/bin/python scripts/benchmark.py --dry-run
-
-# Live namespace benchmark (requires setup_lab.sh, running backend, and matching HMG_INGEST_KEY)
-HMG_INGEST_KEY="<your-key>" venv/bin/python scripts/benchmark.py --runs 30
+HMG_INGEST_KEY="$HMG_INGEST_KEY" venv/bin/python scripts/benchmark.py --runs 100
 ```
+
+<details>
+<summary><strong>Environment Variables Reference</strong></summary>
+
+| Variable | Requirement / Default | Purpose |
+| --- | --- | --- |
+| `HMG_OWNER_PIN` | Required in prod (`>= 6` chars) | Clinic Owner PIN login & disable-protection check. |
+| `HMG_ANALYST_USER` | Default: `analyst` | SOC Analyst username. |
+| `HMG_ANALYST_PASSWORD` | Required in prod (`>= 12` chars) | SOC Analyst password. |
+| `HMG_INGEST_KEY` | Required in prod (`>= 12` chars) | Shared secret for `X-HMG-Ingest-Key` on loopback `/api/events`. |
+| `HMG_AUTH_SECRET` | Required in prod (`>= 16` chars) | HMAC-SHA256 token signing secret. |
+| `HMG_AUTH_DISABLED` | Must be unset/`false` in prod | Bypass auth (dev/tests only). |
+| `HMG_ALLOW_DEV_DEFAULTS` | Unset (`1` for dev/CI only) | Permit dev defaults and synthetic testclient loopback. |
+| `HMG_NFT_DRY_RUN` | Unset (`1` simulates in memory) | Disable live `sudo -n nft` calls. |
+| `HMG_DB_PATH` | Default: `hmg.db` | SQLite database file path. |
+| `HMG_WEBHOOK_URL` | Optional | Outbound JSON webhook for `medium`/`high` alerts. |
+| `HMG_TELEGRAM_BOT_TOKEN` / `HMG_TELEGRAM_CHAT_ID` | Optional | Outbound Telegram alert config for `medium`/`high` alerts. |
+
+</details>

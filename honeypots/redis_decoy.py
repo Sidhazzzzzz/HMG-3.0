@@ -64,53 +64,45 @@ def parse_redis_command(raw: bytes) -> list[str]:
 
 
 def handle_redis_tokens(tokens: list[str]) -> tuple[bytes, dict[str, Any], bool]:
-    """Build a fake Redis response and redacted telemetry details.
+    """Build a fake Redis response and metadata-only telemetry (no raw args).
 
     Returns ``(response_bytes, event_details, should_close)``.
     """
     if not tokens:
-        return b"", {"command": ""}, False
+        return b"", {"command": "", "arg_count": 0}, False
 
-    cmd = tokens[0].upper()
+    cmd = tokens[0].upper()[:32]
     args = tokens[1:]
+    base_details: dict[str, Any] = {"command": cmd, "arg_count": len(args)}
 
     if cmd == "PING":
-        return b"+PONG\r\n", {"command": "PING", "args": args[:2]}, False
+        return b"+PONG\r\n", base_details, False
 
     if cmd == "AUTH":
-        details: dict[str, Any] = {"command": "AUTH"}
-        if len(args) >= 2:
-            details["username"] = args[0]
-            pw = args[1]
-        elif len(args) == 1:
-            pw = args[0]
-        else:
-            pw = ""
-        details["password_redacted"] = True
-        details["password_length"] = len(pw)
-        return b"-ERR invalid password\r\n", details, False
+        pw = args[1] if len(args) >= 2 else (args[0] if len(args) == 1 else "")
+        base_details["password_redacted"] = True
+        base_details["password_length"] = len(pw)
+        return b"-ERR invalid password\r\n", base_details, False
 
     if cmd == "INFO":
-        return _format_bulk_string(FAKE_REDIS_INFO), {"command": "INFO"}, False
+        return _format_bulk_string(FAKE_REDIS_INFO), base_details, False
 
     if cmd == "KEYS":
-        pattern = args[0] if args else "*"
-        return b"*0\r\n", {"command": "KEYS", "pattern": pattern}, False
+        return b"*0\r\n", base_details, False
 
     if cmd == "CONFIG":
-        sub = args[0].upper() if args else ""
         return (
             b"-ERR unknown or disabled command 'CONFIG'\r\n",
-            {"command": f"CONFIG {sub}".strip()},
+            base_details,
             False,
         )
 
     if cmd == "QUIT":
-        return b"+OK\r\n", {"command": "QUIT"}, True
+        return b"+OK\r\n", base_details, True
 
     return (
-        f"-ERR unknown command '{tokens[0]}'\r\n".encode("utf-8", errors="replace"),
-        {"command": cmd, "args": args[:4]},
+        f"-ERR unknown command '{cmd}'\r\n".encode("utf-8", errors="replace"),
+        base_details,
         False,
     )
 
