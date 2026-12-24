@@ -204,16 +204,22 @@ function IncidentInspectorContent({
                     <span
                       className="font-mono-tech text-[10px] px-2 py-0.5 rounded border"
                       style={{
-                        borderColor: incident.enforced
-                          ? 'var(--hmg-danger)'
-                          : 'var(--hmg-warn)',
-                        color: incident.enforced
-                          ? 'var(--hmg-danger)'
-                          : 'var(--hmg-warn)',
+                        borderColor:
+                          incident.enforced === true
+                            ? 'var(--hmg-danger)'
+                            : 'var(--hmg-warn)',
+                        color:
+                          incident.enforced === true
+                            ? 'var(--hmg-danger)'
+                            : 'var(--hmg-warn)',
                         backgroundColor: 'var(--hmg-well)',
                       }}
                     >
-                      {incident.enforced ? 'ENFORCED' : 'BLOCK ENDED'}
+                      {incident.enforced === true
+                        ? 'ENFORCED'
+                        : incident.enforced === null
+                          ? 'UNKNOWN'
+                          : 'BLOCK ENDED'}
                     </span>
                   )}
                   <span

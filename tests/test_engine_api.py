@@ -1284,4 +1284,73 @@ def test_health_endpoint_caches_audit_verification(
     assert calls == 1
 
 
+def test_correlation_window_uses_most_recent_events_not_oldest(
+    api_client: TestClient,
+) -> None:
+    """100 noise events in the window must not hide newer high-risk SSH attacks."""
+    from backend.db import get_connection
+
+    conn = get_connection()
+    try:
+        with conn:
+            for i in range(100):
+                mm = 56 + (i // 60)
+                ss = i % 60
+                conn.execute(
+                    """
+                    INSERT INTO events (
+                        timestamp, source_ip, source_port, target_ip, target_port,
+                        protocol, honeypot_service, event_type, severity,
+                        details_json, incident_id
+                    )
+                    VALUES (?, '10.10.10.10', ?, '10.10.10.1', 8088, 'tcp',
+                            'http_decoy', 'http_probe', 'low', '{"method":"GET","path":"/"}', NULL)
+                    """,
+                    (f"2026-12-24T11:{mm:02d}:{ss:02d}Z", 40000 + i),
+                )
+    finally:
+        conn.close()
+
+    login_resp = api_client.post(
+        "/api/events",
+        headers=INGEST_HEADERS,
+        json={
+            "source_ip": "10.10.10.10",
+            "source_port": 59001,
+            "target_ip": "10.10.10.1",
+            "target_port": 2222,
+            "honeypot_service": "ssh_decoy",
+            "event_type": "ssh_login_attempt",
+            "details": {"username": "root", "session_id": "win-bypass"},
+            "timestamp": "2026-12-24T11:59:00Z",
+        },
+    )
+    assert login_resp.status_code == 201
+
+    cmd_resp = api_client.post(
+        "/api/events",
+        headers=INGEST_HEADERS,
+        json={
+            "source_ip": "10.10.10.10",
+            "source_port": 59001,
+            "target_ip": "10.10.10.1",
+            "target_port": 2222,
+            "honeypot_service": "ssh_decoy",
+            "event_type": "ssh_command",
+            "details": {
+                "username": "root",
+                "command": "cat /etc/passwd",
+                "session_id": "win-bypass",
+            },
+            "timestamp": "2026-12-24T11:59:10Z",
+        },
+    )
+    assert cmd_resp.status_code == 201
+    body = cmd_resp.json()
+    assert body["risk_tier"] == "high"
+    assert body["risk_score"] >= 70
+    assert body["incident"]["status"] == "auto_quarantined"
+    assert body["incident"]["enforced"] is True
+
+
 

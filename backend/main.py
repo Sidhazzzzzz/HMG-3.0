@@ -679,90 +679,93 @@ async def manual_quarantine(
             detail=f"Blocking failed for {ip}: firewall command unavailable or denied",
         ) from exc
 
-    now_iso = utc_now_iso()
-    conn = get_connection()
-    updated_incident: dict[str, Any] | None = None
-    try:
-        with conn:
-            conn.execute(
-                """
-                INSERT INTO devices (ip_address, zone, status, first_seen, last_seen)
-                VALUES (?, 'lan', 'quarantined', ?, ?)
-                ON CONFLICT(ip_address) DO UPDATE SET
-                    status = 'quarantined',
-                    last_seen = excluded.last_seen
-                """,
-                (ip, now_iso, now_iso),
-            )
-            inc_row = conn.execute(
-                """
-                SELECT * FROM incidents
-                WHERE source_ip = ?
-                  AND status IN ('pending_approval', 'auto_quarantined', 'quarantined')
-                ORDER BY id DESC
-                LIMIT 1
-                """,
-                (ip,),
-            ).fetchone()
-            if inc_row is not None:
-                incident_id = int(inc_row["id"])
+    def _persist_quarantine() -> dict[str, Any]:
+        now_iso = utc_now_iso()
+        conn = get_connection()
+        try:
+            with conn:
                 conn.execute(
                     """
-                    UPDATE incidents
-                    SET status = 'quarantined', decided_by = ?, decided_at = ?
-                    WHERE id = ?
+                    INSERT INTO devices (ip_address, zone, status, first_seen, last_seen)
+                    VALUES (?, 'lan', 'quarantined', ?, ?)
+                    ON CONFLICT(ip_address) DO UPDATE SET
+                        status = 'quarantined',
+                        last_seen = excluded.last_seen
                     """,
-                    (user.actor, now_iso, incident_id),
+                    (ip, now_iso, now_iso),
                 )
-            else:
-                cur = conn.execute(
+                inc_row = conn.execute(
                     """
-                    INSERT INTO incidents (
-                        source_ip, status, severity, reason, event_count,
-                        first_seen, last_seen, decided_by, decided_at
-                    )
-                    VALUES (?, 'quarantined', 'high', ?, 0, ?, ?, ?, ?)
+                    SELECT * FROM incidents
+                    WHERE source_ip = ?
+                      AND status IN ('pending_approval', 'auto_quarantined', 'quarantined')
+                    ORDER BY id DESC
+                    LIMIT 1
                     """,
-                    (ip, reason, now_iso, now_iso, user.actor, now_iso),
-                )
-                incident_id = int(cur.lastrowid)
-
-            if q_result["action"] == "quarantined":
-                conn.execute(
-                    """
-                    INSERT INTO quarantines (
-                        incident_id, ip_address, status, rule_handle,
-                        reason, created_at, created_by
+                    (ip,),
+                ).fetchone()
+                if inc_row is not None:
+                    incident_id = int(inc_row["id"])
+                    conn.execute(
+                        """
+                        UPDATE incidents
+                        SET status = 'quarantined', decided_by = ?, decided_at = ?
+                        WHERE id = ?
+                        """,
+                        (user.actor, now_iso, incident_id),
                     )
-                    VALUES (?, ?, 'quarantined', ?, ?, ?, ?)
-                    """,
-                    (
-                        incident_id,
-                        ip,
-                        f"{NFT_SET_NAME}:{ip}",
-                        reason,
-                        now_iso,
-                        user.actor,
-                    ),
-                )
+                else:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO incidents (
+                            source_ip, status, severity, reason, event_count,
+                            first_seen, last_seen, decided_by, decided_at
+                        )
+                        VALUES (?, 'quarantined', 'high', ?, 0, ?, ?, ?, ?)
+                        """,
+                        (ip, reason, now_iso, now_iso, user.actor, now_iso),
+                    )
+                    incident_id = int(cur.lastrowid)
 
-            refreshed = conn.execute(
-                "SELECT * FROM incidents WHERE id = ?", (incident_id,)
-            ).fetchone()
-            updated_incident = _enrich_incident(conn, refreshed, include_timeline=False)
-    finally:
-        conn.close()
+                if q_result["action"] == "quarantined":
+                    conn.execute(
+                        """
+                        INSERT INTO quarantines (
+                            incident_id, ip_address, status, rule_handle,
+                            reason, created_at, created_by
+                        )
+                        VALUES (?, ?, 'quarantined', ?, ?, ?, ?)
+                        """,
+                        (
+                            incident_id,
+                            ip,
+                            f"{NFT_SET_NAME}:{ip}",
+                            reason,
+                            now_iso,
+                            user.actor,
+                        ),
+                    )
 
-    append_audit(
-        actor=user.actor,
-        action="manual_quarantined",
-        payload={
-            "ip": ip,
-            "friendly_name": friendly_name,
-            "incident_id": updated_incident["id"],
-            "timeout_seconds": q_result.get("timeout_seconds"),
-        },
-    )
+                refreshed = conn.execute(
+                    "SELECT * FROM incidents WHERE id = ?", (incident_id,)
+                ).fetchone()
+                result_inc = _enrich_incident(conn, refreshed, include_timeline=False)
+        finally:
+            conn.close()
+
+        append_audit(
+            actor=user.actor,
+            action="manual_quarantined",
+            payload={
+                "ip": ip,
+                "friendly_name": friendly_name,
+                "incident_id": result_inc["id"],
+                "timeout_seconds": q_result.get("timeout_seconds"),
+            },
+        )
+        return result_inc
+
+    updated_incident = await asyncio.to_thread(_persist_quarantine)
     await ws_manager.broadcast("quarantine_changed", q_result)
     await ws_manager.broadcast("incident_updated", updated_incident)
     return {"quarantine": q_result, "incident": updated_incident}
@@ -790,60 +793,64 @@ async def manual_release(
             detail=f"Release failed for {ip}: firewall command unavailable or denied",
         ) from exc
 
-    now_iso = utc_now_iso()
-    conn = get_connection()
-    updated_incidents: list[dict[str, Any]] = []
-    try:
-        with conn:
-            conn.execute(
-                "UPDATE devices SET status = 'active' WHERE ip_address = ?",
-                (ip,),
-            )
-            conn.execute(
-                """
-                UPDATE quarantines
-                SET status = 'released', released_at = ?, released_by = ?
-                WHERE ip_address = ? AND status IN ('auto_quarantined', 'quarantined')
-                """,
-                (now_iso, user.actor, ip),
-            )
-            target_rows = conn.execute(
-                """
-                SELECT id FROM incidents
-                WHERE source_ip = ?
-                  AND status IN ('auto_quarantined', 'quarantined', 'pending_approval')
-                """,
-                (ip,),
-            ).fetchall()
-            for r in target_rows:
-                inc_id = int(r["id"])
+    def _persist_release() -> list[dict[str, Any]]:
+        now_iso = utc_now_iso()
+        conn = get_connection()
+        result_list: list[dict[str, Any]] = []
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE devices SET status = 'active' WHERE ip_address = ?",
+                    (ip,),
+                )
                 conn.execute(
                     """
-                    UPDATE incidents
-                    SET status = 'released', decided_by = ?, decided_at = ?
-                    WHERE id = ?
+                    UPDATE quarantines
+                    SET status = 'released', released_at = ?, released_by = ?
+                    WHERE ip_address = ? AND status IN ('auto_quarantined', 'quarantined')
                     """,
-                    (user.actor, now_iso, inc_id),
+                    (now_iso, user.actor, ip),
                 )
-                refreshed = conn.execute(
-                    "SELECT * FROM incidents WHERE id = ?", (inc_id,)
-                ).fetchone()
-                updated_incidents.append(
-                    _enrich_incident(conn, refreshed, include_timeline=False)
-                )
-    finally:
-        conn.close()
+                target_rows = conn.execute(
+                    """
+                    SELECT id FROM incidents
+                    WHERE source_ip = ?
+                      AND status IN ('auto_quarantined', 'quarantined', 'pending_approval')
+                    """,
+                    (ip,),
+                ).fetchall()
+                for r in target_rows:
+                    inc_id = int(r["id"])
+                    conn.execute(
+                        """
+                        UPDATE incidents
+                        SET status = 'released', decided_by = ?, decided_at = ?
+                        WHERE id = ?
+                        """,
+                        (user.actor, now_iso, inc_id),
+                    )
+                    refreshed = conn.execute(
+                        "SELECT * FROM incidents WHERE id = ?", (inc_id,)
+                    ).fetchone()
+                    result_list.append(
+                        _enrich_incident(conn, refreshed, include_timeline=False)
+                    )
+        finally:
+            conn.close()
 
-    append_audit(
-        actor=user.actor,
-        action="quarantine_released",
-        payload={
-            "ip": ip,
-            "friendly_name": resolve_friendly_name(ip),
-            "removed": release_result.get("removed"),
-            "incident_ids": [inc["id"] for inc in updated_incidents],
-        },
-    )
+        append_audit(
+            actor=user.actor,
+            action="quarantine_released",
+            payload={
+                "ip": ip,
+                "friendly_name": resolve_friendly_name(ip),
+                "removed": release_result.get("removed"),
+                "incident_ids": [inc["id"] for inc in result_list],
+            },
+        )
+        return result_list
+
+    updated_incidents = await asyncio.to_thread(_persist_release)
     await ws_manager.broadcast("quarantine_changed", release_result)
     for inc in updated_incidents:
         await ws_manager.broadcast("incident_updated", inc)
@@ -855,52 +862,56 @@ async def dismiss_incident(
     incident_id: int,
     user: AuthUser = Depends(require_operator),
 ) -> dict[str, Any]:
-    now_iso = utc_now_iso()
-    conn = get_connection()
-    try:
-        with conn:
-            row = conn.execute(
-                "SELECT * FROM incidents WHERE id = ?", (incident_id,)
-            ).fetchone()
-            if row is None:
-                raise HTTPException(status_code=404, detail="Incident not found")
-            enforced_ips = get_enforced_ips()
-            if enforced_ips is None:
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="Cannot verify firewall state before dismissing",
+    def _persist_dismiss() -> dict[str, Any]:
+        now_iso = utc_now_iso()
+        conn = get_connection()
+        try:
+            with conn:
+                row = conn.execute(
+                    "SELECT * FROM incidents WHERE id = ?", (incident_id,)
+                ).fetchone()
+                if row is None:
+                    raise HTTPException(status_code=404, detail="Incident not found")
+                enforced_ips = get_enforced_ips()
+                if enforced_ips is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="Cannot verify firewall state before dismissing",
+                    )
+                if row["source_ip"] in enforced_ips:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Unblock device before dismissing",
+                    )
+                conn.execute(
+                    """
+                    UPDATE incidents
+                    SET status = 'dismissed', decided_by = ?, decided_at = ?
+                    WHERE id = ?
+                    """,
+                    (user.actor, now_iso, incident_id),
                 )
-            if row["source_ip"] in enforced_ips:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="Unblock device before dismissing",
+                refreshed = conn.execute(
+                    "SELECT * FROM incidents WHERE id = ?", (incident_id,)
+                ).fetchone()
+                result_inc = _enrich_incident(
+                    conn, refreshed, include_timeline=False, enforced_ips=enforced_ips
                 )
-            conn.execute(
-                """
-                UPDATE incidents
-                SET status = 'dismissed', decided_by = ?, decided_at = ?
-                WHERE id = ?
-                """,
-                (user.actor, now_iso, incident_id),
-            )
-            refreshed = conn.execute(
-                "SELECT * FROM incidents WHERE id = ?", (incident_id,)
-            ).fetchone()
-            updated = _enrich_incident(
-                conn, refreshed, include_timeline=False, enforced_ips=enforced_ips
-            )
-    finally:
-        conn.close()
+        finally:
+            conn.close()
 
-    append_audit(
-        actor=user.actor,
-        action="incident_dismissed",
-        payload={
-            "incident_id": incident_id,
-            "source_ip": updated["source_ip"],
-            "friendly_name": updated["friendly_name"],
-        },
-    )
+        append_audit(
+            actor=user.actor,
+            action="incident_dismissed",
+            payload={
+                "incident_id": incident_id,
+                "source_ip": result_inc["source_ip"],
+                "friendly_name": result_inc["friendly_name"],
+            },
+        )
+        return result_inc
+
+    updated = await asyncio.to_thread(_persist_dismiss)
     await ws_manager.broadcast("incident_updated", updated)
     return updated
 

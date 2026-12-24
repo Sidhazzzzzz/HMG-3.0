@@ -202,12 +202,11 @@ export default function App() {
       }
     }
 
-    const [fullList, settings, fw, audit, verify] = await Promise.all([
+    const [fullList, settings, fw, audit] = await Promise.all([
       fetchIncidents(),
       fetchSettings(),
       fetchFirewallRules().catch(() => EMPTY_FIREWALL),
       fetchAuditLog(),
-      verifyAuditChain(),
     ])
     const currentId = selectedIncidentIdRef.current
     const detail =
@@ -223,7 +222,6 @@ export default function App() {
       settings,
       fw,
       audit,
-      verify,
       detail,
     }
   }, [])
@@ -246,7 +244,6 @@ export default function App() {
       )
       setFirewallState(snap.fw || EMPTY_FIREWALL)
       setAuditEntries(snap.audit || [])
-      setAuditVerifyResult(snap.verify || null)
       if (snap.detail) {
         setSelectedIncidentDetail(snap.detail)
       }
@@ -297,7 +294,16 @@ export default function App() {
     fetchMe()
       .then(() => loadSnapshot(session.role))
       .then((snap) => {
-        if (!cancelled) applySnapshot(snap)
+        if (!cancelled) {
+          applySnapshot(snap)
+          if (session.role === 'analyst') {
+            verifyAuditChain()
+              .then((verify) => {
+                if (!cancelled) setAuditVerifyResult(verify)
+              })
+              .catch(() => {})
+          }
+        }
       })
       .catch((err) => {
         if (!cancelled) setErrorBanner(err.message)
@@ -309,6 +315,16 @@ export default function App() {
 
   useEffect(() => {
     if (!session?.token) return undefined
+    let refreshTimer = null
+    const scheduleRefresh = () => {
+      if (refreshTimer !== null) {
+        window.clearTimeout(refreshTimer)
+      }
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = null
+        refreshAll()
+      }, 300)
+    }
     const disconnect = connectGatewayWebSocket({
       token: session.token,
       onStatusChange: setWsStatus,
@@ -330,11 +346,16 @@ export default function App() {
           msg.type === 'incident_updated' ||
           msg.type === 'quarantine_changed'
         ) {
-          refreshAll()
+          scheduleRefresh()
         }
       },
     })
-    return disconnect
+    return () => {
+      if (refreshTimer !== null) {
+        window.clearTimeout(refreshTimer)
+      }
+      disconnect()
+    }
   }, [session, clearStateAndSignOut, refreshAll, refreshAudit])
 
   function handleAuthenticated(nextSession) {
@@ -671,7 +692,7 @@ export default function App() {
   const blockedCount = ownerIncidents.filter(
     (i) =>
       (i.status === 'auto_quarantined' || i.status === 'quarantined') &&
-      i.enforced !== false,
+      i.enforced === true,
   ).length
 
   return (

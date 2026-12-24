@@ -105,6 +105,11 @@ CREATE TABLE IF NOT EXISTS settings (
     updated_at TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_events_source_ts ON events(source_ip, timestamp);
+CREATE INDEX IF NOT EXISTS idx_events_incident ON events(incident_id);
+CREATE INDEX IF NOT EXISTS idx_incidents_source_status ON incidents(source_ip, status);
+CREATE INDEX IF NOT EXISTS idx_quarantines_ip ON quarantines(ip_address);
+
 CREATE TRIGGER IF NOT EXISTS prevent_audit_update
 BEFORE UPDATE ON audit_log
 BEGIN
@@ -160,9 +165,11 @@ def compute_audit_hash(
 
 
 def init_db(db_path: str | Path | None = None) -> None:
-    """Create all tables, append-only triggers, and default settings if missing."""
+    """Create all tables, indexes, append-only triggers, and default settings if missing."""
     conn = get_connection(db_path)
     try:
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
         with conn:
             conn.executescript(SCHEMA_SQL)
             now = utc_now_iso()

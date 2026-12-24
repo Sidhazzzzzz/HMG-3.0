@@ -349,4 +349,64 @@ describe('Pass A.5b Frontend Truthful State & UX Guardrails', () => {
     expect(screen.getByText(/T1110/).style.color).toBe('var(--hmg-danger)')
     expect(screen.getByText(/T1087/).style.color).toBe('var(--hmg-text-muted)')
   })
+
+  it('renders unknown firewall state truthfully when enforced is null', () => {
+    const unknownIncident = {
+      id: 77,
+      source_ip: '10.10.10.44',
+      friendly_name: 'Unknown Device (10.10.10.44)',
+      status: 'auto_quarantined',
+      enforced: null,
+      risk_score: 85,
+      risk_tier: 'high',
+      risk_breakdown: [
+        { rule_id: 'ssh_login_attempt', points: 35, reason: 'Auth', mitre_id: 'T1110' },
+      ],
+      mitre_tags: [
+        { id: 'T1110', name: 'Brute Force', tactic: 'Credential Access' },
+      ],
+      owner_summary: 'Unknown Device (10.10.10.44) tried to sign in to remote control access.',
+      last_seen: '2026-12-24T10:00:00Z',
+    }
+
+    const { unmount } = render(
+      <OwnerView
+        incidents={[unknownIncident]}
+        devices={[]}
+        section="overview"
+        autoBlockEnabled
+        onRequestToggleAutoBlock={vi.fn()}
+        onBlockDevice={vi.fn()}
+        onRequestUnblock={vi.fn()}
+        onDismissIncident={vi.fn()}
+        onDownloadBrief={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByText('Firewall state unknown')).toBeInTheDocument()
+    expect(screen.queryByText(/access blocked/i)).not.toBeInTheDocument()
+    expect(screen.getByText('Review needed')).toBeInTheDocument()
+    // Blocked Devices KPI must be 0 when enforced is null
+    const blockedMetric = screen.getByText('Blocked Devices').parentElement
+    expect(blockedMetric.textContent).toContain('0')
+    expect(blockedMetric.textContent).not.toContain('1')
+    unmount()
+
+    render(
+      <IncidentInspector
+        incident={unknownIncident}
+        loading={false}
+        busyAction={null}
+        onClose={vi.fn()}
+        onBlockDevice={vi.fn()}
+        onReleaseDevice={vi.fn()}
+        onDismissIncident={vi.fn()}
+        onExportIncident={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByText('UNKNOWN')).toBeInTheDocument()
+    expect(screen.queryByText('BLOCK ENDED')).not.toBeInTheDocument()
+    expect(screen.queryByText('ENFORCED')).not.toBeInTheDocument()
+  })
 })

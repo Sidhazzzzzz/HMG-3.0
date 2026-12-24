@@ -19,7 +19,22 @@ function getOwnerIncidentPresentation(incident) {
   const isQuarantineStatus =
     incident.status === 'auto_quarantined' || incident.status === 'quarantined'
   const blockEnded = isQuarantineStatus && incident.enforced === false
+  const unknownState = isQuarantineStatus && incident.enforced === null
 
+  if (unknownState) {
+    return {
+      label: 'Firewall state unknown',
+      color: 'var(--hmg-warn)',
+      gateLabel: 'STATE UNKNOWN',
+      targetLabel: 'Review needed',
+      targetColor: 'var(--hmg-warn)',
+      blockEnded: false,
+      unknownState: true,
+      activelyBlocked: false,
+      isPending: false,
+      isResolved: false,
+    }
+  }
   if (blockEnded) {
     return {
       label: 'Block ended',
@@ -28,6 +43,7 @@ function getOwnerIncidentPresentation(incident) {
       targetLabel: 'Review needed',
       targetColor: 'var(--hmg-warn)',
       blockEnded: true,
+      unknownState: false,
       activelyBlocked: false,
       isPending: false,
       isResolved: false,
@@ -41,6 +57,7 @@ function getOwnerIncidentPresentation(incident) {
       targetLabel: 'Access blocked',
       targetColor: 'var(--hmg-safe)',
       blockEnded: false,
+      unknownState: false,
       activelyBlocked: true,
       isPending: false,
       isResolved: false,
@@ -54,6 +71,7 @@ function getOwnerIncidentPresentation(incident) {
       targetLabel: 'Access blocked',
       targetColor: 'var(--hmg-safe)',
       blockEnded: false,
+      unknownState: false,
       activelyBlocked: true,
       isPending: false,
       isResolved: false,
@@ -67,6 +85,7 @@ function getOwnerIncidentPresentation(incident) {
       targetLabel: 'Review needed',
       targetColor: 'var(--hmg-warn)',
       blockEnded: false,
+      unknownState: false,
       activelyBlocked: false,
       isPending: true,
       isResolved: false,
@@ -80,6 +99,7 @@ function getOwnerIncidentPresentation(incident) {
       targetLabel: 'Access restored',
       targetColor: 'var(--hmg-text-secondary)',
       blockEnded: false,
+      unknownState: false,
       activelyBlocked: false,
       isPending: false,
       isResolved: true,
@@ -92,6 +112,7 @@ function getOwnerIncidentPresentation(incident) {
     targetLabel: 'Closed',
     targetColor: 'var(--hmg-text-muted)',
     blockEnded: false,
+    unknownState: false,
     activelyBlocked: false,
     isPending: false,
     isResolved: true,
@@ -566,14 +587,14 @@ export default function OwnerView({
   const activelyBlocked = incidents.filter(
     (inc) =>
       (inc.status === 'auto_quarantined' || inc.status === 'quarantined') &&
-      inc.enforced !== false,
+      inc.enforced === true,
   )
   const needsReview = incidents.filter((inc) => {
     const isQuarantined =
       inc.status === 'auto_quarantined' || inc.status === 'quarantined'
     return (
       inc.status === 'pending_approval' ||
-      (isQuarantined && inc.enforced === false)
+      (isQuarantined && inc.enforced !== true)
     )
   })
   const resolvedIncidents = incidents
@@ -592,7 +613,7 @@ export default function OwnerView({
         .filter(
           (inc) =>
             (inc.status === 'auto_quarantined' || inc.status === 'quarantined') &&
-            inc.enforced !== false,
+            inc.enforced === true,
         )
         .map((inc) => ({ ip: inc.source_ip })),
     [incidents],

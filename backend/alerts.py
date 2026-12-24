@@ -15,6 +15,7 @@ logger = logging.getLogger("hmg.alerts")
 
 ALERT_TIERS = frozenset({"medium", "high"})
 DEFAULT_ALERT_TIMEOUT = 3.0
+_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
 
 
 def get_alerts_configured() -> dict[str, bool]:
@@ -100,6 +101,9 @@ def schedule_incident_alert(incident: dict[str, Any]) -> asyncio.Task[dict[str, 
     if not configured["webhook"] and not configured["telegram"]:
         return None
     try:
-        return asyncio.create_task(send_incident_alert(incident))
+        task = asyncio.create_task(send_incident_alert(incident))
+        _BACKGROUND_TASKS.add(task)
+        task.add_done_callback(_BACKGROUND_TASKS.discard)
+        return task
     except RuntimeError:
         return None
