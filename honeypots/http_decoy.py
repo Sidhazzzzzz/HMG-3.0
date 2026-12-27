@@ -122,6 +122,8 @@ def _extract_submitted_fields(raw_body: bytes, content_type: str) -> dict[str, A
             return {}
 
     if "application/x-www-form-urlencoded" in lowered_ct:
+        if "=" not in text:
+            return {"_raw_body": f"<redacted len={len(text)}>"}
         parsed_qs = parse_qs(text, keep_blank_values=True)
         extracted = {k: v[0] if len(v) == 1 else v for k, v in parsed_qs.items()}
         return _summarize_submitted(extracted)
@@ -200,6 +202,26 @@ def create_http_decoy_app(
         async for chunk in request.stream():
             total_bytes += len(chunk)
             if total_bytes > MAX_STREAM_BODY_BYTES:
+                event = HoneypotEventIn(
+                    source_ip=client_host,
+                    source_port=client_port,
+                    target_ip=target_ip,
+                    target_port=target_port,
+                    protocol="tcp",
+                    honeypot_service="http_decoy",
+                    event_type="http_oversized_body",
+                    severity="high",
+                    details={
+                        "method": method,
+                        "path": path,
+                        "query_param_keys": query_param_keys,
+                        "user_agent": user_agent,
+                        "status_code": 413,
+                        "bytes_received": total_bytes,
+                        "body_truncated": True,
+                    },
+                )
+                await common.emit_event(event)
                 return JSONResponse(
                     content={"detail": "Payload Too Large"},
                     status_code=413,

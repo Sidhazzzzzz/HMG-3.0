@@ -142,7 +142,7 @@ def _append_unique(target: list[str], value: Any) -> None:
 def _event_protocol_family(event: dict[str, Any]) -> str | None:
     service = str(event.get("honeypot_service", "")).lower()
     etype = str(event.get("event_type", "")).lower()
-    if etype == "connect_only":
+    if etype in ("connect_only", "redis_http_probe"):
         return None
     if service == "http_decoy" or etype.startswith("http_"):
         return "http"
@@ -169,6 +169,8 @@ def _has_smb_shares(event: dict[str, Any]) -> bool:
 
 
 def _is_destructive_redis_event(event: dict[str, Any]) -> bool:
+    if str(event.get("event_type", "")).lower() == "redis_destructive":
+        return True
     details = event.get("details") or {}
     raw_cmd = " ".join(str(details.get("command", "")).upper().split())
     if not raw_cmd:
@@ -325,9 +327,9 @@ def evaluate_risk(events: list[dict[str, Any]]) -> tuple[int, list[dict[str, Any
     redis_events = [
         ev
         for ev in events
-        if ev.get("event_type") != "connect_only"
+        if ev.get("event_type") not in ("connect_only", "redis_http_probe")
         and (
-            ev.get("event_type") == "redis_probe"
+            ev.get("event_type") in ("redis_probe", "redis_destructive")
             or str(ev.get("honeypot_service", "")).lower() == "redis_decoy"
         )
     ]
@@ -879,8 +881,8 @@ def _process_event_locked(
                 """,
                 (event.source_ip,),
             ).fetchone()
-            if latest_open is not None:
-                open_incident = latest_open
+            open_incident = latest_open
+            if open_incident is not None:
                 if (
                     open_incident["status"] in ("auto_quarantined", "quarantined")
                     and target_status == "pending_approval"

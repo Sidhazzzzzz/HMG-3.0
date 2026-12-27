@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import Any
 
 from backend.models import HoneypotEventIn
@@ -14,18 +15,12 @@ logger = logging.getLogger("hmg.honeypots.redis")
 DEFAULT_REDIS_PORT = 6379
 READ_TIMEOUT_SECONDS = 3.0
 MAX_READ_BYTES = 4096
-MAX_BUFFER_BYTES = 16 * 1024
-MAX_COMMANDS_PER_PACKET = 32
+MAX_BUFFER_BYTES = 64 * 1024
 MAX_RESP_ARRAY_LEN = 128
 
-HTTP_METHOD_PREFIXES = (
-    b"GET ",
-    b"POST ",
-    b"PUT ",
-    b"DELETE ",
-    b"HEAD ",
-    b"OPTIONS ",
-    b"PATCH ",
+_HTTP_FIRST_LINE_RE = re.compile(
+    rb"^(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH)\s+\S+\s+HTTP/1\.[01]\r?$",
+    re.IGNORECASE,
 )
 DESTRUCTIVE_VERBS = frozenset({"SLAVEOF", "REPLICAOF", "FLUSHALL", "FLUSHDB"})
 
@@ -50,18 +45,14 @@ def _format_bulk_string(text: str) -> bytes:
 
 
 def is_http_request(data: bytes) -> bool:
-    """Return True if raw input looks like an HTTP request (cross-protocol SSRF guard)."""
-    upper = data.lstrip().upper()
-    if any(upper.startswith(prefix) for prefix in HTTP_METHOD_PREFIXES):
-        return True
-    if b"\r\nHOST:" in upper or b"\nHOST:" in upper or upper.startswith(b"HOST:"):
-        return True
-    return False
+    """Return True only when the first line is a strict HTTP/1.x request line."""
+    first_line = data.lstrip(b"\r\n").split(b"\n", 1)[0]
+    return bool(_HTTP_FIRST_LINE_RE.match(first_line))
 
 
 def parse_redis_commands(
     buffer: bytes,
-    max_commands: int = MAX_COMMANDS_PER_PACKET,
+    max_commands: int | None = None,
     flush_trailing: bool = False,
 ) -> tuple[list[list[str]], bytes]:
     """Incrementally parse pipelined RESP arrays and inline Redis commands.
@@ -72,7 +63,7 @@ def parse_redis_commands(
     pos = 0
     total = len(buffer)
 
-    while pos < total and len(commands) < max_commands:
+    while pos < total and (max_commands is None or len(commands) < max_commands):
         while pos < total and buffer[pos : pos + 1] in (b"\r", b"\n"):
             pos += 1
         if pos >= total:
@@ -236,15 +227,41 @@ async def start_redis_decoy(
             )
             await common.emit_event(event)
 
+        async def _emit_http_probe(byte_count: int) -> None:
+            logger.warning(
+                "Dropped HTTP request on Redis decoy from %s:%s bytes=%d",
+                source_ip,
+                source_port,
+                byte_count,
+            )
+            event = HoneypotEventIn(
+                source_ip=source_ip,
+                source_port=source_port,
+                target_ip=bind_host,
+                target_port=target_port,
+                protocol="tcp",
+                honeypot_service="redis_decoy",
+                event_type="redis_http_probe",
+                severity="low",
+                details={"bytes_received": byte_count},
+            )
+            await common.emit_event(event)
+
         async def _dispatch_commands(cmds: list[list[str]]) -> bool:
+            replies: list[bytes] = []
+            should_close_after = False
+
+            # Record/emit ALL parsed commands before writing replies so an
+            # immediate client disconnect cannot drop trailing commands.
             for tokens in cmds:
                 resp_bytes, details, should_close = handle_redis_tokens(tokens)
                 cmd_name = str(details.get("command", ""))
-                is_critical = (
-                    cmd_name == "AUTH"
-                    or cmd_name in DESTRUCTIVE_VERBS
+                is_destructive = (
+                    cmd_name in DESTRUCTIVE_VERBS
                     or (cmd_name == "CONFIG" and details.get("subcommand") == "SET")
                 )
+                is_critical = is_destructive or cmd_name == "AUTH"
+                event_type = "redis_destructive" if is_destructive else "redis_probe"
                 logger.info(
                     "Redis probe from %s:%s cmd=%s",
                     source_ip,
@@ -258,18 +275,24 @@ async def start_redis_decoy(
                     target_port=target_port,
                     protocol="tcp",
                     honeypot_service="redis_decoy",
-                    event_type="redis_probe",
+                    event_type=event_type,
                     severity="critical" if is_critical else "high",
                     details=details,
                 )
                 await common.emit_event(event)
-
                 if resp_bytes:
+                    replies.append(resp_bytes)
+                if should_close:
+                    should_close_after = True
+                    break
+
+            for resp_bytes in replies:
+                try:
                     writer.write(resp_bytes)
                     await writer.drain()
-                if should_close:
+                except (ConnectionResetError, BrokenPipeError, OSError):
                     return True
-            return False
+            return should_close_after
 
         try:
             while True:
@@ -279,22 +302,28 @@ async def start_redis_decoy(
                         timeout=READ_TIMEOUT_SECONDS,
                     )
                 except (asyncio.TimeoutError, ConnectionResetError, OSError):
-                    if not received_any:
+                    if pending:
+                        if is_http_request(pending):
+                            await _emit_http_probe(len(pending))
+                        else:
+                            cmds, _ = parse_redis_commands(
+                                pending,
+                                max_commands=None,
+                                flush_trailing=True,
+                            )
+                            await _dispatch_commands(cmds)
+                    elif not received_any:
                         await _emit_connect_only()
                     break
 
                 if not data:
                     if pending:
                         if is_http_request(pending):
-                            logger.warning(
-                                "Dropped HTTP request on Redis decoy from %s:%s",
-                                source_ip,
-                                source_port,
-                            )
+                            await _emit_http_probe(len(pending))
                         else:
                             cmds, _ = parse_redis_commands(
                                 pending,
-                                max_commands=MAX_COMMANDS_PER_PACKET,
+                                max_commands=None,
                                 flush_trailing=True,
                             )
                             await _dispatch_commands(cmds)
@@ -313,16 +342,10 @@ async def start_redis_decoy(
 
                 pending += data
                 if is_http_request(pending):
-                    logger.warning(
-                        "Dropped HTTP request on Redis decoy from %s:%s",
-                        source_ip,
-                        source_port,
-                    )
+                    await _emit_http_probe(len(pending))
                     break
 
-                cmds, pending = parse_redis_commands(
-                    pending, max_commands=MAX_COMMANDS_PER_PACKET
-                )
+                cmds, pending = parse_redis_commands(pending, max_commands=None)
                 if cmds and await _dispatch_commands(cmds):
                     break
         finally:

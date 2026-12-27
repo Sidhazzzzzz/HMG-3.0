@@ -2094,4 +2094,179 @@ def test_non_ascii_bearer_token_and_ingest_key_return_401(
     assert ingest_resp.status_code == 401
 
 
+def test_redis_65_pings_and_110_pings_do_not_bypass_flushall(
+    api_client: TestClient,
+) -> None:
+    from backend.db import get_connection
+    from backend.engine import process_event
+    from backend.models import HoneypotEventIn
+
+    analyst_headers = _login_headers(
+        api_client, username="analyst", password="hmg-analyst-2026"
+    )
+
+    # Part A: 65 PINGs (hits 60/60s cap) + FLUSHALL (redis_destructive) MUST still block
+    ip_a = "10.10.10.140"
+    statuses: list[int] = []
+    for i in range(65):
+        r = api_client.post(
+            "/api/events",
+            headers=INGEST_HEADERS,
+            json={
+                "source_ip": ip_a,
+                "source_port": 60000 + i,
+                "target_ip": "10.10.10.1",
+                "target_port": 6379,
+                "honeypot_service": "redis_decoy",
+                "event_type": "redis_probe",
+                "details": {"command": "PING", "arg_count": 0},
+            },
+        )
+        statuses.append(r.status_code)
+    assert 429 in statuses
+
+    flush_resp = api_client.post(
+        "/api/events",
+        headers=INGEST_HEADERS,
+        json={
+            "source_ip": ip_a,
+            "source_port": 60099,
+            "target_ip": "10.10.10.1",
+            "target_port": 6379,
+            "honeypot_service": "redis_decoy",
+            "event_type": "redis_destructive",
+            "details": {"command": "FLUSHALL", "arg_count": 0},
+        },
+    )
+    assert flush_resp.status_code == 201
+    assert flush_resp.json()["risk_score"] >= 70
+    assert flush_resp.json()["risk_tier"] == "high"
+    assert flush_resp.json()["incident"]["status"] == "auto_quarantined"
+
+    # Part B: Auto-block OFF + FLUSHALL followed by 110 PINGs keeps incident high
+    api_client.post(
+        "/api/protection", headers=analyst_headers, json={"auto_block": False}
+    )
+    ip_b = "10.10.10.141"
+    flush_b = process_event(
+        HoneypotEventIn(
+            source_ip=ip_b,
+            source_port=60200,
+            target_ip="10.10.10.1",
+            target_port=6379,
+            honeypot_service="redis_decoy",
+            event_type="redis_destructive",
+            details={"command": "FLUSHALL", "arg_count": 0},
+            timestamp="2026-12-27T10:15:00Z",
+        )
+    )
+    assert flush_b["risk_score"] >= 70
+
+    conn = get_connection()
+    try:
+        with conn:
+            for i in range(110):
+                mm = 15 + ((i + 1) // 60)
+                ss = (i + 1) % 60
+                conn.execute(
+                    """
+                    INSERT INTO events (
+                        timestamp, source_ip, source_port, target_ip, target_port,
+                        protocol, honeypot_service, event_type, severity,
+                        details_json, incident_id
+                    )
+                    VALUES (?, ?, ?, '10.10.10.1', 6379, 'tcp',
+                            'redis_decoy', 'redis_probe', 'high',
+                            '{"command":"PING","arg_count":0}', NULL)
+                    """,
+                    (f"2026-12-27T10:{mm:02d}:{ss:02d}Z", ip_b, 61000 + i),
+                )
+    finally:
+        conn.close()
+
+    after_flood = process_event(
+        HoneypotEventIn(
+            source_ip=ip_b,
+            source_port=61200,
+            target_ip="10.10.10.1",
+            target_port=6379,
+            honeypot_service="redis_decoy",
+            event_type="redis_probe",
+            details={"command": "PING", "arg_count": 0},
+            timestamp="2026-12-27T10:17:30Z",
+        )
+    )
+    assert after_flood["risk_tier"] == "high"
+    assert after_flood["risk_score"] >= 70
+    assert after_flood["incident"]["status"] == "pending_approval"
+
+
+def test_concurrent_manual_release_does_not_resurrect_incident(
+    api_client: TestClient,
+) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from backend.auth import AuthUser
+    from backend.db import get_connection
+    from backend.engine import process_event
+    from backend.models import HoneypotEventIn
+
+    owner_user = AuthUser(actor="owner:clinic-staff", role="owner")
+    ip = "10.10.10.155"
+
+    # Seed an auto-quarantined incident
+    r = process_event(
+        HoneypotEventIn(
+            source_ip=ip,
+            source_port=62000,
+            target_ip="10.10.10.1",
+            target_port=6379,
+            honeypot_service="redis_decoy",
+            event_type="redis_destructive",
+            details={"command": "FLUSHALL", "arg_count": 0},
+            timestamp="2026-12-27T10:10:00Z",
+        )
+    )
+    inc_id = r["incident"]["id"]
+    assert r["incident"]["status"] == "auto_quarantined"
+
+    barrier = threading.Barrier(2)
+
+    def _run_release() -> dict[str, Any]:
+        barrier.wait()
+        return asyncio.run(main_module.manual_release(ip, user=owner_user))
+
+    def _run_low_event() -> dict[str, Any]:
+        barrier.wait()
+        return process_event(
+            HoneypotEventIn(
+                source_ip=ip,
+                source_port=62001,
+                target_ip="10.10.10.1",
+                target_port=8088,
+                honeypot_service="http_decoy",
+                event_type="http_probe",
+                details={"method": "GET", "path": "/"},
+                timestamp="2026-12-27T10:10:05Z",
+            )
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_rel = pool.submit(_run_release)
+        f_ev = pool.submit(_run_low_event)
+        f_rel.result()
+        f_ev.result()
+
+    # The originally quarantined incident MUST stay released (never resurrected)
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT status FROM incidents WHERE id = ?", (inc_id,)
+        ).fetchone()
+        assert row["status"] == "released"
+    finally:
+        conn.close()
+
+
 

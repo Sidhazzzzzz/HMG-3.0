@@ -348,7 +348,7 @@ def _build_owner_protocols(events: list[dict[str, Any]]) -> list[str]:
     seen: set[str] = set()
     for ev in events:
         etype = str(ev.get("event_type", "")).lower()
-        if etype == "connect_only":
+        if etype in ("connect_only", "redis_http_probe"):
             continue
         service = str(ev.get("honeypot_service", "")).lower()
         if service == "http_decoy" or etype.startswith("http_"):
@@ -631,7 +631,7 @@ async def ingest_event(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Event ingestion is restricted to loopback addresses",
         )
-    if not check_ingest_rate_limit(
+    if event.event_type != "redis_destructive" and not check_ingest_rate_limit(
         event.source_ip, event.honeypot_service, event.event_type
     ):
         raise HTTPException(
@@ -1008,48 +1008,49 @@ async def manual_release(
 
     def _persist_release() -> list[dict[str, Any]]:
         now_iso = utc_now_iso()
-        conn = get_connection()
-        result_list: list[dict[str, Any]] = []
-        try:
-            with conn:
-                conn.execute(
-                    "UPDATE devices SET status = 'active' WHERE ip_address = ?",
-                    (ip,),
-                )
-                conn.execute(
-                    """
-                    UPDATE quarantines
-                    SET status = 'released', released_at = ?, released_by = ?
-                    WHERE ip_address = ? AND status IN ('auto_quarantined', 'quarantined')
-                    """,
-                    (now_iso, user.actor, ip),
-                )
-                target_rows = conn.execute(
-                    """
-                    SELECT id FROM incidents
-                    WHERE source_ip = ?
-                      AND status IN ('auto_quarantined', 'quarantined', 'pending_approval')
-                    """,
-                    (ip,),
-                ).fetchall()
-                for r in target_rows:
-                    inc_id = int(r["id"])
+        with source_lock(ip):
+            conn = get_connection()
+            result_list: list[dict[str, Any]] = []
+            try:
+                with conn:
+                    conn.execute(
+                        "UPDATE devices SET status = 'active' WHERE ip_address = ?",
+                        (ip,),
+                    )
                     conn.execute(
                         """
-                        UPDATE incidents
-                        SET status = 'released', decided_by = ?, decided_at = ?
-                        WHERE id = ?
+                        UPDATE quarantines
+                        SET status = 'released', released_at = ?, released_by = ?
+                        WHERE ip_address = ? AND status IN ('auto_quarantined', 'quarantined')
                         """,
-                        (user.actor, now_iso, inc_id),
+                        (now_iso, user.actor, ip),
                     )
-                    refreshed = conn.execute(
-                        "SELECT * FROM incidents WHERE id = ?", (inc_id,)
-                    ).fetchone()
-                    result_list.append(
-                        _enrich_incident(conn, refreshed, include_timeline=False)
-                    )
-        finally:
-            conn.close()
+                    target_rows = conn.execute(
+                        """
+                        SELECT id FROM incidents
+                        WHERE source_ip = ?
+                          AND status IN ('auto_quarantined', 'quarantined', 'pending_approval')
+                        """,
+                        (ip,),
+                    ).fetchall()
+                    for r in target_rows:
+                        inc_id = int(r["id"])
+                        conn.execute(
+                            """
+                            UPDATE incidents
+                            SET status = 'released', decided_by = ?, decided_at = ?
+                            WHERE id = ?
+                            """,
+                            (user.actor, now_iso, inc_id),
+                        )
+                        refreshed = conn.execute(
+                            "SELECT * FROM incidents WHERE id = ?", (inc_id,)
+                        ).fetchone()
+                        result_list.append(
+                            _enrich_incident(conn, refreshed, include_timeline=False)
+                        )
+            finally:
+                conn.close()
 
         append_audit(
             actor=user.actor,
@@ -1084,41 +1085,53 @@ async def dismiss_incident(
 ) -> dict[str, Any]:
     def _persist_dismiss() -> dict[str, Any]:
         now_iso = utc_now_iso()
-        conn = get_connection()
+        lookup_conn = get_connection()
         try:
-            with conn:
-                row = conn.execute(
-                    "SELECT * FROM incidents WHERE id = ?", (incident_id,)
-                ).fetchone()
-                if row is None:
-                    raise HTTPException(status_code=404, detail="Incident not found")
-                enforced_ips = get_enforced_ips()
-                if enforced_ips is None:
-                    raise HTTPException(
-                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                        detail="Cannot verify firewall state before dismissing",
-                    )
-                if row["source_ip"] in enforced_ips:
-                    raise HTTPException(
-                        status_code=status.HTTP_409_CONFLICT,
-                        detail="Unblock device before dismissing",
-                    )
-                conn.execute(
-                    """
-                    UPDATE incidents
-                    SET status = 'dismissed', decided_by = ?, decided_at = ?
-                    WHERE id = ?
-                    """,
-                    (user.actor, now_iso, incident_id),
-                )
-                refreshed = conn.execute(
-                    "SELECT * FROM incidents WHERE id = ?", (incident_id,)
-                ).fetchone()
-                result_inc = _enrich_incident(
-                    conn, refreshed, include_timeline=False, enforced_ips=enforced_ips
-                )
+            initial_row = lookup_conn.execute(
+                "SELECT source_ip FROM incidents WHERE id = ?", (incident_id,)
+            ).fetchone()
+            if initial_row is None:
+                raise HTTPException(status_code=404, detail="Incident not found")
+            target_ip = str(initial_row["source_ip"])
         finally:
-            conn.close()
+            lookup_conn.close()
+
+        with source_lock(target_ip):
+            conn = get_connection()
+            try:
+                with conn:
+                    row = conn.execute(
+                        "SELECT * FROM incidents WHERE id = ?", (incident_id,)
+                    ).fetchone()
+                    if row is None:
+                        raise HTTPException(status_code=404, detail="Incident not found")
+                    enforced_ips = get_enforced_ips()
+                    if enforced_ips is None:
+                        raise HTTPException(
+                            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="Cannot verify firewall state before dismissing",
+                        )
+                    if row["source_ip"] in enforced_ips:
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail="Unblock device before dismissing",
+                        )
+                    conn.execute(
+                        """
+                        UPDATE incidents
+                        SET status = 'dismissed', decided_by = ?, decided_at = ?
+                        WHERE id = ?
+                        """,
+                        (user.actor, now_iso, incident_id),
+                    )
+                    refreshed = conn.execute(
+                        "SELECT * FROM incidents WHERE id = ?", (incident_id,)
+                    ).fetchone()
+                    result_inc = _enrich_incident(
+                        conn, refreshed, include_timeline=False, enforced_ips=enforced_ips
+                    )
+            finally:
+                conn.close()
 
         append_audit(
             actor=user.actor,

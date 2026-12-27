@@ -268,3 +268,69 @@ def test_partial_unique_index_prevents_duplicate_open_incidents_per_ip(
     finally:
         conn.close()
 
+
+def test_init_db_migrates_legacy_duplicate_open_incidents_without_crash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3 as _sqlite3
+
+    db_file = tmp_path / "legacy_dups.db"
+    monkeypatch.setenv("HMG_DB_PATH", str(db_file))
+
+    # Build a legacy incidents table without the partial unique index and insert 2 open rows
+    raw = _sqlite3.connect(str(db_file))
+    try:
+        raw.execute(
+            """
+            CREATE TABLE incidents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_ip TEXT NOT NULL,
+                status TEXT NOT NULL,
+                severity TEXT NOT NULL DEFAULT 'high',
+                reason TEXT NOT NULL DEFAULT '',
+                event_count INTEGER NOT NULL DEFAULT 1,
+                first_seen TEXT NOT NULL,
+                last_seen TEXT NOT NULL,
+                decided_by TEXT,
+                decided_at TEXT
+            )
+            """
+        )
+        raw.execute(
+            """
+            INSERT INTO incidents (source_ip, status, first_seen, last_seen)
+            VALUES ('10.10.10.10', 'pending_approval', '2026-12-27T09:00:00Z', '2026-12-27T09:00:00Z')
+            """
+        )
+        raw.execute(
+            """
+            INSERT INTO incidents (source_ip, status, first_seen, last_seen)
+            VALUES ('10.10.10.10', 'auto_quarantined', '2026-12-27T09:01:00Z', '2026-12-27T09:01:00Z')
+            """
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+    # init_db() must migrate older duplicate to dismissed and create unique index cleanly
+    init_db()
+
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT id, status, decided_by FROM incidents WHERE source_ip = '10.10.10.10' ORDER BY id"
+        ).fetchall()
+        assert len(rows) == 2
+        assert rows[0]["status"] == "dismissed"
+        assert rows[0]["decided_by"] == "system:migration"
+        assert rows[1]["status"] == "auto_quarantined"
+
+        audit_rows = conn.execute(
+            "SELECT actor, action, payload_json FROM audit_log WHERE action = 'duplicate_open_incidents_dismissed'"
+        ).fetchall()
+        assert len(audit_rows) == 1
+        assert audit_rows[0]["actor"] == "system:migration"
+    finally:
+        conn.close()
+

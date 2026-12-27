@@ -167,12 +167,54 @@ def compute_audit_hash(
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
+def _migrate_duplicate_open_incidents(
+    conn: sqlite3.Connection,
+) -> list[dict[str, Any]]:
+    """Dismiss older duplicate open incidents per IP before creating the unique index."""
+    table_exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'incidents'"
+    ).fetchone()
+    if not table_exists:
+        return []
+
+    dup_rows = conn.execute(
+        """
+        SELECT id, source_ip FROM incidents
+        WHERE status IN ('pending_approval', 'auto_quarantined', 'quarantined')
+          AND id NOT IN (
+              SELECT MAX(id) FROM incidents
+              WHERE status IN ('pending_approval', 'auto_quarantined', 'quarantined')
+              GROUP BY source_ip
+          )
+        ORDER BY id ASC
+        """
+    ).fetchall()
+    if not dup_rows:
+        return []
+
+    now = utc_now_iso()
+    dup_ids = [int(r["id"]) for r in dup_rows]
+    placeholders = ",".join("?" for _ in dup_ids)
+    with conn:
+        conn.execute(
+            f"""
+            UPDATE incidents
+            SET status = 'dismissed', decided_by = 'system:migration', decided_at = ?
+            WHERE id IN ({placeholders})
+            """,
+            [now, *dup_ids],
+        )
+    return [{"id": int(r["id"]), "source_ip": str(r["source_ip"])} for r in dup_rows]
+
+
 def init_db(db_path: str | Path | None = None) -> None:
     """Create all tables, indexes, append-only triggers, and default settings if missing."""
+    migrated_dups: list[dict[str, Any]] = []
     conn = get_connection(db_path)
     try:
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA synchronous = NORMAL;")
+        migrated_dups = _migrate_duplicate_open_incidents(conn)
         with conn:
             conn.executescript(SCHEMA_SQL)
             now = utc_now_iso()
@@ -186,6 +228,17 @@ def init_db(db_path: str | Path | None = None) -> None:
                 )
     finally:
         conn.close()
+
+    if migrated_dups:
+        append_audit(
+            actor="system:migration",
+            action="duplicate_open_incidents_dismissed",
+            payload={
+                "dismissed_ids": [r["id"] for r in migrated_dups],
+                "source_ips": sorted({r["source_ip"] for r in migrated_dups}),
+            },
+            db_path=db_path,
+        )
 
 
 def append_audit(

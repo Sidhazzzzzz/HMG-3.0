@@ -68,7 +68,7 @@ flowchart TB
 - **Fail-closed startup:** Outside `HMG_ALLOW_DEV_DEFAULTS=1`, startup refuses `HMG_AUTH_DISABLED=1`, default values, or short secrets (`HMG_OWNER_PIN >= 6`, `HMG_ANALYST_PASSWORD >= 12`, `HMG_INGEST_KEY >= 12`, `HMG_AUTH_SECRET >= 16`).
 - **RBAC policy:** HS256 bearer tokens with `owner` (PIN) and `analyst` (credentials) roles enforced via `require_operator` / `require_analyst`. Turning off auto-blocking via `POST /api/protection` requires the Owner PIN for `owner`; analysts toggle directly with `actor=analyst:...`.
 - **Single-use WebSocket tickets:** `POST /api/ws-ticket` issues 30s single-use tickets for `/ws?ticket=...`. JWTs never appear in WebSocket URLs; missing, legacy `?token=`, expired, or reused tickets close with code `1008`.
-- **Recursive telemetry sanitization:** `sanitize_details()` in `honeypots/common.py` redacts nested credential/token keys and caps depth (`4`), collection items (`50`), and string length (`256`). HTTP skips raw `text/plain`/malformed JSON bodies and query values; Redis logs command name and `arg_count` only; SSH redacts inline credentials (`-p`, `--password`, `Bearer`, `token=`); SMB records protocol, byte count, and known share names only.
+- **Recursive telemetry sanitization:** `sanitize_details()` in `honeypots/common.py` redacts nested credential/token keys and caps depth (`4`), collection items (`50`), and string length (`256`). HTTP skips raw `text/plain`/malformed JSON bodies and query values; Redis logs command name and `arg_count` only; SSH has common credential forms redacted (`-p`, `-a`, `--password`, `sudo -S`, `htpasswd -b`, `X-API-Key`, `Authorization`, `user:pw@host`, `chpasswd`); SMB records protocol, byte count, and known share names only.
 - **Loopback ingestion & flood caps:** `POST /api/events` requires both `X-HMG-Ingest-Key` and a loopback peer (`127.0.0.1` / `::1`), with per-source rate limiting (`60/60s`, tracked via `dropped_events`), a 100-event correlation window cap, and `asyncio.to_thread` offloading for blocking `nft` and SQLite work. `GET /api/incidents` omits `replay_steps` (returned only on `GET /api/incidents/{id}`).
 - **Cached health & active-block guards:** `/api/health` caches `verify_audit_chain()` status (60s TTL, warmed at startup, refreshed on `GET /api/audit/verify`). Dismissing an actively enforced incident returns `409 Conflict`, and firewall failures return explicit `pending_approval` (`blocking_failed: true`), `enforced: null`, or `503` without `500` crashes.
 - **No-spoof login rate limit:** `POST /api/auth/login` and owner auto-block disable confirmation cap failures at `5/60s` strictly per `request.client.host` (run Uvicorn with `--no-proxy-headers`).
@@ -154,7 +154,7 @@ HMG_INGEST_KEY="$HMG_INGEST_KEY" venv/bin/python3 honeypots/run_all.py
 sudo ip netns exec attacker venv/bin/python3 scripts/worm_attack.py
 ```
 
-**LAN TLS via reverse proxy:** When exposing the console on a LAN behind a local TLS reverse proxy, (1) deny `/api/events` at the proxy, (2) block the proxy port in `nftables` for `@quarantined_ips`, and (3) only trust `X-Forwarded-For` from the local proxy (`127.0.0.1`).
+**LAN TLS via reverse proxy:** When exposing the console on a LAN behind a local TLS reverse proxy, (1) deny `/api/events` at the proxy, (2) block the proxy port in `nftables` for `@quarantined_ips`, and (3) keep Uvicorn running with `--no-proxy-headers` — note that behind a local reverse proxy, all clients share the `127.0.0.1` login rate-limit bucket.
 
 ### 4. Tests & Benchmarks
 

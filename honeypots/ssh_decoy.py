@@ -33,16 +33,32 @@ _INLINE_CRED_PATTERNS = (
         r"([^\s|]+)"
         r"(\s*\|\s*(?:sudo\s+)?chpasswd\b)"
     ),
+    # echo/printf password | sudo -S
+    re.compile(
+        r"(?i)(\b(?:echo|printf)\s+(?:-[ne]+\s+)?(['\"]))"
+        r"(?:[^'\"\\]|\\(?!n))+"
+        r"((?:\\n)?\2\s*\|\s*sudo\s+(?:-[A-Za-z]*S[A-Za-z]*\b))"
+    ),
+    re.compile(
+        r"(?i)(\b(?:echo|printf)\s+(?:-[ne]+\s+)?)"
+        r"([^\s|]+)"
+        r"(\s*\|\s*sudo\s+(?:-[A-Za-z]*S[A-Za-z]*\b))"
+    ),
     # --password=val / --password val / --user user:pw
     re.compile(r"(?i)(--(?:password|passwd|pwd|pass|pin|pw|token|secret|api[-_]?key)=)(?:'[^']*'|\"[^\"]*\"|\S+)"),
     re.compile(r"(?i)(--(?:password|passwd|pwd|pass|pin|pw|token|secret|api[-_]?key)\s+)(?:'[^']*'|\"[^\"]*\"|\S+)"),
     re.compile(r"(?i)(--user(?:=|\s+)(['\"]?)[^:\s'\"]+:)([^'\"\s]+)(\2)"),
     # curl -u user:pw (with or without space)
     re.compile(r"(?i)(\bcurl\b[^\n]*?\s-u\s*(['\"]?)[^:\s'\"]+:)([^'\"\s]+)(\2)"),
-    # sshpass / mysql / mariadb / redis-cli -p<pw> or -p <pw>
+    # sshpass / mysql / mariadb / redis-cli -p<pw> or -p <pw>, redis-cli -a <pw>
     re.compile(r"(?i)(\b(?:mysql|mariadb|sshpass|redis-cli)\b[^\n]*?\s-p\s*)(?:'[^']*'|\"[^\"]*\"|\S+)"),
+    re.compile(r"(?i)(\bredis-cli\b[^\n]*?\s-a\s*)(?:'[^']*'|\"[^\"]*\"|\S+)"),
+    # htpasswd -b <file> <user> <pw> (including combined flags like -cb / -nb)
+    re.compile(r"(?i)(\bhtpasswd\b[^\n]*?\s-[A-Za-z]*b[A-Za-z]*\s+\S+\s+\S+\s+)(?:'[^']*'|\"[^\"]*\"|\S+)"),
     # user:pw@host — preserve @host
     re.compile(r"([A-Za-z0-9._-]+:)([^\s/@'\"]+)(@)"),
+    # HTTP API-Key / Authorization header values (e.g., -H "X-API-Key: ..." / Authorization: ...)
+    re.compile(r"(?i)((?:x-api-key|authorization)\s*:\s*(?:bearer\s+|basic\s+|token\s+)?)([^'\"\n\r]+)"),
     # Bearer / Basic auth headers
     re.compile(r"(?i)(\b(?:bearer|basic)\s+)([A-Za-z0-9._~+/=-]+)"),
     # ENV / KEY=val secret assignments (e.g. export AWS_SECRET_ACCESS_KEY=..., DB_PASS=..., APP_PIN=...)

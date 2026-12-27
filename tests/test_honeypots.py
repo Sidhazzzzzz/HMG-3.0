@@ -535,6 +535,12 @@ def test_common_sensitive_key_tokens_redact_all_expanded_tokens() -> None:
         ("export DB_PASS=hunter2secret", "hunter2secret", "DB_PASS="),
         ("echo user:chpwsec1 | chpasswd", "chpwsec1", "chpasswd"),
         ("echo 'user:chpwquoted2' | sudo chpasswd", "chpwquoted2", "chpasswd"),
+        ("redis-cli -a redispw123 PING", "redispw123", "redis-cli"),
+        ('curl -H "X-API-Key: sk-apikey-987" http://10.10.20.50/', "sk-apikey-987", "X-API-Key:"),
+        ('curl -H "Authorization: rawauthtok77" http://10.10.20.50/', "rawauthtok77", "Authorization:"),
+        ("echo sudopw456 | sudo -S id", "sudopw456", "sudo -S"),
+        ("echo 'sudopwquoted' | sudo -S cat /etc/shadow", "sudopwquoted", "sudo -S"),
+        ("htpasswd -b /etc/htpasswd alice htpasspw99", "htpasspw99", "alice"),
     ],
 )
 def test_ssh_redact_command_all_leak_patterns(
@@ -571,7 +577,38 @@ def test_http_decoy_rejects_oversized_body_with_413(
 
     status_code = asyncio.run(_run())
     assert status_code == 413
-    assert captured_backend_posts == []
+    assert len(captured_backend_posts) == 1
+    ev = HoneypotEventIn.model_validate(captured_backend_posts[0][1])
+    assert ev.event_type == "http_oversized_body"
+    assert ev.details["path"] == "/login"
+    assert ev.details["method"] == "POST"
+    assert ev.details["bytes_received"] > 64 * 1024
+    assert ev.details["body_truncated"] is True
+    assert "AAAA" not in str(ev.details)
+
+
+def test_http_decoy_bare_form_body_uses_raw_body_marker(
+    captured_backend_posts: list[tuple[str, dict[str, Any]]],
+) -> None:
+    app = create_http_decoy_app(bind_host="10.10.10.1", bind_port=8088)
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=app, client=("10.10.10.10", 51305))
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://10.10.10.1:8088",
+        ) as client:
+            await client.post(
+                "/login",
+                content=b"hunter2",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+
+    asyncio.run(_run())
+    assert len(captured_backend_posts) == 1
+    details = captured_backend_posts[0][1]["details"]
+    assert "hunter2" not in str(details)
+    assert details["submitted_fields"] == {"_raw_body": "<redacted len=7>"}
 
 
 def test_connect_only_probes_emitted_and_score_zero(
@@ -653,7 +690,7 @@ def test_redis_decoy_pipelined_commands_config_subcommand_and_http_drop(
             w2.close()
             await w2.wait_closed()
 
-            # 3. HTTP requests targeting Redis port must be dropped with zero events
+            # 3. HTTP requests targeting Redis port emit zero-score redis_http_probe and close
             for http_payload in (
                 b"GET / HTTP/1.1\r\nHost: 10.10.10.1:6379\r\n\r\n",
                 b"POST / HTTP/1.1\r\nHost: localhost:6379\r\n\r\nFLUSHALL\r\n",
@@ -673,9 +710,19 @@ def test_redis_decoy_pipelined_commands_config_subcommand_and_http_drop(
 
     asyncio.run(_run())
 
-    # Only the 4 real Redis commands (PING, FLUSHALL, CONFIG SET, CONFIG GET)
-    assert len(captured_backend_posts) == 4
-    cmds = [p["details"] for _, p in captured_backend_posts]
+    from backend.engine import evaluate_risk
+
+    assert len(captured_backend_posts) == 6
+    types = [p["event_type"] for _, p in captured_backend_posts]
+    assert types == [
+        "redis_probe",
+        "redis_destructive",
+        "redis_destructive",
+        "redis_probe",
+        "redis_http_probe",
+        "redis_http_probe",
+    ]
+    cmds = [p["details"] for _, p in captured_backend_posts[:4]]
     assert cmds[0]["command"] == "PING"
     assert cmds[1]["command"] == "FLUSHALL"
     assert captured_backend_posts[1][1]["severity"] == "critical"
@@ -689,3 +736,64 @@ def test_redis_decoy_pipelined_commands_config_subcommand_and_http_drop(
     assert cmds[3]["command"] == "CONFIG"
     assert cmds[3]["subcommand"] == "GET"
     assert "requirepass" not in str(cmds[3])
+
+    # redis_http_probe must score 0 and stay excluded from multi-protocol bonus
+    http_probes = [p for _, p in captured_backend_posts[4:]]
+    score_only, rules_only = evaluate_risk(http_probes)
+    assert score_only == 0
+    assert rules_only == []
+    score_combo, rules_combo = evaluate_risk(
+        [
+            *http_probes,
+            {
+                "honeypot_service": "http_decoy",
+                "event_type": "http_sensitive_probe",
+                "details": {"method": "GET", "path": "/login"},
+            },
+        ]
+    )
+    assert score_combo == 25
+    assert [r["rule_id"] for r in rules_combo] == ["http_sensitive_path"]
+
+
+def test_redis_decoy_40_pings_flushall_immediate_close_and_inline_get(
+    captured_backend_posts: list[tuple[str, dict[str, Any]]],
+) -> None:
+    async def _run() -> None:
+        server = await start_redis_decoy(host="127.0.0.1", port=0)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            # 1. 40 PINGs + FLUSHALL in a single packet (must NOT truncate at 32)
+            r1, w1 = await asyncio.open_connection("127.0.0.1", port)
+            w1.write(b"PING\r\n" * 40 + b"FLUSHALL\r\n")
+            await w1.drain()
+            await asyncio.wait_for(r1.read(2048), timeout=2.0)
+            w1.close()
+            await w1.wait_closed()
+
+            # 2. 2 PINGs + FLUSHALL with immediate close
+            _, w2 = await asyncio.open_connection("127.0.0.1", port)
+            w2.write(b"PING\r\nPING\r\nFLUSHALL\r\n")
+            await w2.drain()
+            w2.close()
+            await w2.wait_closed()
+
+            # 3. Inline GET x + FLUSHALL must NOT be misclassified as HTTP
+            r3, w3 = await asyncio.open_connection("127.0.0.1", port)
+            w3.write(b"GET x\r\nFLUSHALL\r\n")
+            await w3.drain()
+            await asyncio.wait_for(r3.read(512), timeout=2.0)
+            w3.close()
+            await w3.wait_closed()
+
+            await asyncio.sleep(0.1)
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(_run())
+
+    destructive = [p for _, p in captured_backend_posts if p["event_type"] == "redis_destructive"]
+    assert len(destructive) == 3
+    assert len(captured_backend_posts) == 41 + 3 + 2
+    assert all(p["event_type"] != "redis_http_probe" for _, p in captured_backend_posts)
