@@ -316,14 +316,26 @@ export default function App() {
   useEffect(() => {
     if (!session?.token) return undefined
     let refreshTimer = null
+    let maxWaitTimer = null
+    const flushRefresh = () => {
+      if (refreshTimer !== null) {
+        window.clearTimeout(refreshTimer)
+        refreshTimer = null
+      }
+      if (maxWaitTimer !== null) {
+        window.clearTimeout(maxWaitTimer)
+        maxWaitTimer = null
+      }
+      refreshAll()
+    }
     const scheduleRefresh = () => {
       if (refreshTimer !== null) {
         window.clearTimeout(refreshTimer)
       }
-      refreshTimer = window.setTimeout(() => {
-        refreshTimer = null
-        refreshAll()
-      }, 300)
+      refreshTimer = window.setTimeout(flushRefresh, 300)
+      if (maxWaitTimer === null) {
+        maxWaitTimer = window.setTimeout(flushRefresh, 1500)
+      }
     }
     const disconnect = connectGatewayWebSocket({
       token: session.token,
@@ -353,6 +365,9 @@ export default function App() {
     return () => {
       if (refreshTimer !== null) {
         window.clearTimeout(refreshTimer)
+      }
+      if (maxWaitTimer !== null) {
+        window.clearTimeout(maxWaitTimer)
       }
       disconnect()
     }

@@ -195,13 +195,17 @@ def authenticate_credentials(
 ) -> AuthUser | None:
     """Authenticate either an owner PIN or an analyst username/password."""
     if pin is not None and pin != "":
-        if hmac.compare_digest(pin, get_owner_pin()):
+        if hmac.compare_digest(pin.encode("utf-8"), get_owner_pin().encode("utf-8")):
             return AuthUser(actor="owner:clinic-staff", role="owner")
         return None
 
     if username is not None and password is not None:
-        user_ok = hmac.compare_digest(username, get_analyst_user())
-        pass_ok = hmac.compare_digest(password, get_analyst_password())
+        user_ok = hmac.compare_digest(
+            username.encode("utf-8"), get_analyst_user().encode("utf-8")
+        )
+        pass_ok = hmac.compare_digest(
+            password.encode("utf-8"), get_analyst_password().encode("utf-8")
+        )
         if user_ok and pass_ok:
             return AuthUser(actor=f"analyst:{username}", role="analyst")
         return None

@@ -2,7 +2,8 @@ import '@testing-library/jest-dom/vitest'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import * as api from '../api'
-import { buildTopologyModel } from '../topology/buildTopologyModel'
+import { buildReplayState, buildTopologyModel } from '../topology/buildTopologyModel'
+import OwnerView from '../components/OwnerView'
 import DetectiveView from '../components/DetectiveView'
 import Topology2D from '../components/Topology2D'
 import TopologyView from '../components/TopologyView'
@@ -310,5 +311,81 @@ describe('Pass B Interactive Topology & Shared Filters', () => {
       expect(detailSpy).toHaveBeenCalledWith(101)
       expect(screen.getByRole('button', { name: /pause replay/i })).toBeInTheDocument()
     })
+  })
+
+  it('OwnerView renders server behavior_chips, decoy hits, and threat lines from reduced Owner payload', () => {
+    const reducedOwnerIncidents = [
+      {
+        id: 202,
+        source_ip: '10.10.10.10',
+        device_name: 'Unknown Device (10.10.10.10)',
+        friendly_name: 'Unknown Device (10.10.10.10)',
+        status: 'auto_quarantined',
+        enforced: true,
+        blocking_failed: false,
+        reason: 'Stopped automatically.',
+        owner_summary: 'Stopped automatically.',
+        event_count: 2,
+        first_seen: '2026-12-27T09:30:00Z',
+        last_seen: '2026-12-27T09:30:10Z',
+        protocols: ['HTTP', 'REDIS'],
+        behavior_chips: [
+          'Probed Admin Login',
+          'Tried to Wipe or Reconfigure Database',
+        ],
+      },
+    ]
+
+    render(
+      <OwnerView
+        incidents={reducedOwnerIncidents}
+        devices={[
+          {
+            id: 1,
+            ip_address: '10.10.10.10',
+            friendly_name: 'Unknown Device (10.10.10.10)',
+            event_count: 2,
+          },
+        ]}
+        section="overview"
+        autoBlockEnabled
+        onRequestToggleAutoBlock={vi.fn()}
+        onBlockDevice={vi.fn()}
+        onRequestUnblock={vi.fn()}
+        onDismissIncident={vi.fn()}
+        onDownloadBrief={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByText('Probed Admin Login')).toBeInTheDocument()
+    expect(screen.getByText('Tried to Wipe or Reconfigure Database')).toBeInTheDocument()
+    expect(screen.queryByText('Checked Decoy Portal')).not.toBeInTheDocument()
+
+    // Non-zero decoy hits & threat-to-decoy lines derived from reduced protocols field
+    expect(screen.getByTestId('topo-threat-10.10.10.10-HTTP')).toBeInTheDocument()
+    expect(screen.getByTestId('topo-threat-10.10.10.10-REDIS')).toBeInTheDocument()
+    expect(screen.getByTestId('topo-decoy-HTTP')).toHaveTextContent('1 hit')
+    expect(screen.getByTestId('topo-decoy-REDIS')).toHaveTextContent('1 hit')
+    expect(screen.getByTestId('topo-decoy-SSH')).toHaveTextContent('0 hits')
+    expect(screen.getByTestId('topo-decoy-SMB')).toHaveTextContent('0 hits')
+  })
+
+  it('buildReplayState treats enforced: null as not blocked (B20)', () => {
+    const state = buildReplayState({
+      incident: {
+        id: 303,
+        source_ip: '10.10.10.10',
+        status: 'auto_quarantined',
+        enforced: null,
+      },
+      timeline: [
+        { id: 1, honeypot_service: 'ssh_decoy', event_type: 'ssh_login_attempt' },
+      ],
+      eventIndex: 0,
+      playing: false,
+    })
+
+    expect(state.enforced).toBe(false)
+    expect(state.isFinalBlocked).toBe(false)
   })
 })

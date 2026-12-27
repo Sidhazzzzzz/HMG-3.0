@@ -111,7 +111,9 @@ export default function TopologyView({
       Array.isArray(latestIncident.timeline) &&
       latestIncident.timeline.length > 0
     ) {
-      timeline = latestIncident.timeline
+      timeline = latestIncident.timeline.filter(
+        (ev) => ev?.event_type !== 'connect_only',
+      )
       timelineCacheRef.current.set(latestIncident.id, timeline)
     }
 
@@ -119,7 +121,9 @@ export default function TopologyView({
       setHeaderLoading(true)
       try {
         const detail = await fetchIncidentDetail(latestIncident.id)
-        timeline = detail?.timeline || []
+        timeline = (detail?.timeline || []).filter(
+          (ev) => ev?.event_type !== 'connect_only',
+        )
         timelineCacheRef.current.set(latestIncident.id, timeline)
       } catch {
         timeline = []

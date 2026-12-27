@@ -314,12 +314,29 @@ def test_three_tier_risk_policy_and_multi_protocol_bonus(
     ).json()
     assert len(medium_incidents) == 1
     med = medium_incidents[0]
-    assert med["risk_score"] == 45
-    assert med["risk_tier"] == "medium"
+    for stripped in (
+        "risk_breakdown",
+        "risk_score",
+        "risk_tier",
+        "severity",
+        "mitre_tags",
+        "iocs",
+        "replay_steps",
+    ):
+        assert stripped not in med
     assert med["status"] == "pending_approval"
     assert med["friendly_name"] == "Front Desk PC"
+    assert med["device_name"] == "Front Desk PC"
     assert "Front Desk PC" in med["owner_summary"]
     assert "Block or Dismiss" in med["owner_summary"]
+
+    analyst_med = [
+        inc
+        for inc in api_client.get("/api/incidents", headers=analyst_headers).json()
+        if inc["source_ip"] == "10.10.10.20"
+    ][0]
+    assert analyst_med["risk_score"] == 45
+    assert analyst_med["risk_tier"] == "medium"
     assert get_active_rules() == []
 
     # 3. HTTP probe on 10.10.10.10 (already has SMB) triggers multi-protocol bonus:
@@ -403,8 +420,12 @@ def test_high_risk_ssh_mitre_v20_firewall_table_and_audit_actors(
     assert body["incident"]["status"] == "auto_quarantined"
 
     incident_id = body["incident"]["id"]
-    detail = api_client.get(
+    owner_detail = api_client.get(
         f"/api/incidents/{incident_id}", headers=owner_headers
+    ).json()
+    assert "mitre_tags" not in owner_detail
+    detail = api_client.get(
+        f"/api/incidents/{incident_id}", headers=analyst_headers
     ).json()
     mitre_ids = {tag["id"] for tag in detail["mitre_tags"]}
     assert "T1110" in mitre_ids
@@ -974,13 +995,13 @@ def test_protection_audit_actors_for_owner_and_analyst(
         api_client, username="analyst", password="hmg-analyst-2026"
     )
 
-    # Owner must supply PIN to disable auto_block
+    # Owner must supply PIN to disable auto_block (403, not 401)
     no_pin = api_client.post(
         "/api/protection",
         headers=owner_headers,
         json={"auto_block": False},
     )
-    assert no_pin.status_code == 401
+    assert no_pin.status_code == 403
 
     owner_off = api_client.post(
         "/api/protection",
@@ -1698,6 +1719,277 @@ def test_redis_destructive_verbs_high_risk_and_no_http_volume_autoblock(
     assert http_res["risk_tier"] == "noise"
     assert http_res["incident"]["status"] == "pending_approval"
     assert http_res["incident"]["enforced"] is False
+
+
+def test_events_endpoint_wires_per_bucket_rate_limit(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend import engine as engine_module
+
+    engine_module.reset_ingest_rate_limiter()
+    monkeypatch.setattr(engine_module, "INGEST_RATE_LIMIT_PER_SOURCE", 2)
+
+    for i in range(2):
+        r = api_client.post(
+            "/api/events",
+            headers=INGEST_HEADERS,
+            json={
+                "source_ip": "10.10.10.66",
+                "source_port": 56000 + i,
+                "target_ip": "10.10.10.1",
+                "target_port": 6379,
+                "honeypot_service": "redis_decoy",
+                "event_type": "redis_probe",
+                "details": {"command": "PING", "arg_count": 0},
+            },
+        )
+        assert r.status_code == 201
+
+    capped = api_client.post(
+        "/api/events",
+        headers=INGEST_HEADERS,
+        json={
+            "source_ip": "10.10.10.66",
+            "source_port": 56002,
+            "target_ip": "10.10.10.1",
+            "target_port": 6379,
+            "honeypot_service": "redis_decoy",
+            "event_type": "redis_probe",
+            "details": {"command": "PING", "arg_count": 0},
+        },
+    )
+    assert capped.status_code == 429
+
+    # Different (service, event_type) for the SAME IP must still pass
+    ssh_resp = api_client.post(
+        "/api/events",
+        headers=INGEST_HEADERS,
+        json={
+            "source_ip": "10.10.10.66",
+            "source_port": 56010,
+            "target_ip": "10.10.10.1",
+            "target_port": 2222,
+            "honeypot_service": "ssh_decoy",
+            "event_type": "ssh_login_attempt",
+            "details": {"username": "root", "session_id": "rl-ok"},
+        },
+    )
+    assert ssh_resp.status_code == 201
+
+
+def test_owner_isolation_rest_and_ws_and_untrusted_origin_rejected(
+    api_client: TestClient,
+) -> None:
+    stripped_keys = {
+        "risk_breakdown",
+        "risk_score",
+        "risk_tier",
+        "severity",
+        "mitre_tags",
+        "iocs",
+        "replay_steps",
+    }
+    owner_headers = _login_headers(api_client, pin="1234")
+    analyst_headers = _login_headers(
+        api_client, username="analyst", password="hmg-analyst-2026"
+    )
+
+    # Emit HTTP + SMB connect_only + Redis destructive command
+    api_client.post(
+        "/api/events",
+        headers=INGEST_HEADERS,
+        json={
+            "source_ip": "10.10.10.10",
+            "source_port": 57100,
+            "target_ip": "10.10.10.1",
+            "target_port": 8088,
+            "honeypot_service": "http_decoy",
+            "event_type": "http_sensitive_probe",
+            "details": {"method": "GET", "path": "/admin"},
+            "timestamp": "2026-12-27T09:30:00Z",
+        },
+    )
+    api_client.post(
+        "/api/events",
+        headers=INGEST_HEADERS,
+        json={
+            "source_ip": "10.10.10.10",
+            "source_port": 57101,
+            "target_ip": "10.10.10.1",
+            "target_port": 4450,
+            "honeypot_service": "smb_decoy",
+            "event_type": "connect_only",
+            "details": {"bytes_received": 0, "shares": []},
+            "timestamp": "2026-12-27T09:30:05Z",
+        },
+    )
+    api_client.post(
+        "/api/events",
+        headers=INGEST_HEADERS,
+        json={
+            "source_ip": "10.10.10.10",
+            "source_port": 57102,
+            "target_ip": "10.10.10.1",
+            "target_port": 6379,
+            "honeypot_service": "redis_decoy",
+            "event_type": "redis_probe",
+            "details": {"command": "FLUSHALL", "arg_count": 0},
+            "timestamp": "2026-12-27T09:30:10Z",
+        },
+    )
+
+    # REST list & detail projection for owner
+    owner_list = api_client.get("/api/incidents", headers=owner_headers).json()
+    assert len(owner_list) == 1
+    owner_inc = owner_list[0]
+    assert stripped_keys.isdisjoint(owner_inc.keys())
+    assert owner_inc["device_name"] == "Unknown Device (10.10.10.10)"
+    assert owner_inc["protocols"] == ["HTTP", "REDIS"]  # excludes connect_only SMB
+    assert "Probed Admin Login" in owner_inc["behavior_chips"]
+    assert "Tried to Wipe or Reconfigure Database" in owner_inc["behavior_chips"]
+    assert "Searched Shared Folders" not in owner_inc["behavior_chips"]
+
+    inc_id = owner_inc["id"]
+    owner_detail = api_client.get(
+        f"/api/incidents/{inc_id}", headers=owner_headers
+    ).json()
+    assert stripped_keys.isdisjoint(owner_detail.keys())
+    for ev in owner_detail["timeline"]:
+        assert set(ev.keys()) == {"id", "timestamp", "honeypot_service", "event_type"}
+
+    # Quarantine / release / dismiss responses also project for owner
+    q_inc = api_client.post("/api/quarantine/10.10.10.10", headers=owner_headers).json()["incident"]
+    assert stripped_keys.isdisjoint(q_inc.keys())
+    rel_inc = api_client.post("/api/release/10.10.10.10", headers=owner_headers).json()["incidents"][0]
+    assert stripped_keys.isdisjoint(rel_inc.keys())
+    dis_inc = api_client.post(f"/api/incidents/{inc_id}/dismiss", headers=owner_headers).json()
+    assert stripped_keys.isdisjoint(dis_inc.keys())
+
+    # Untrusted WebSocket Origin must be rejected with 1008
+    bad_ticket = api_client.post("/api/ws-ticket", headers=owner_headers).json()["ticket"]
+    with pytest.raises(Exception):
+        with api_client.websocket_connect(
+            f"/ws?ticket={bad_ticket}",
+            headers={"origin": "http://evil.example"},
+        ):
+            pass
+
+    # Owner WS receives stripped payloads; Analyst WS receives full payloads
+    owner_ticket = api_client.post("/api/ws-ticket", headers=owner_headers).json()["ticket"]
+    analyst_ticket = api_client.post("/api/ws-ticket", headers=analyst_headers).json()["ticket"]
+    with (
+        api_client.websocket_connect(
+            f"/ws?ticket={owner_ticket}",
+            headers={"origin": "http://127.0.0.1:5173"},
+        ) as owner_ws,
+        api_client.websocket_connect(
+            f"/ws?ticket={analyst_ticket}",
+            headers={"origin": "http://127.0.0.1:5173"},
+        ) as analyst_ws,
+    ):
+        api_client.post(
+            "/api/events",
+            headers=INGEST_HEADERS,
+            json={
+                "source_ip": "10.10.10.15",
+                "source_port": 57200,
+                "target_ip": "10.10.10.1",
+                "target_port": 8088,
+                "honeypot_service": "http_decoy",
+                "event_type": "http_sensitive_probe",
+                "details": {"method": "GET", "path": "/.env"},
+                "timestamp": "2026-12-27T09:31:00Z",
+            },
+        )
+        owner_ev_msg = owner_ws.receive_json()
+        owner_inc_msg = owner_ws.receive_json()
+        analyst_ev_msg = analyst_ws.receive_json()
+        analyst_inc_msg = analyst_ws.receive_json()
+
+        assert owner_ev_msg["type"] == "event_received"
+        assert "risk_score" not in owner_ev_msg["data"]
+        assert "risk_tier" not in owner_ev_msg["data"]
+        assert owner_inc_msg["type"] == "incident_updated"
+        assert stripped_keys.isdisjoint(owner_inc_msg["data"].keys())
+        assert "protocols" in owner_inc_msg["data"]
+        assert "behavior_chips" in owner_inc_msg["data"]
+
+        assert analyst_ev_msg["data"]["risk_score"] == 25
+        assert analyst_inc_msg["data"]["risk_score"] == 25
+        assert "risk_breakdown" in analyst_inc_msg["data"]
+
+
+def test_blocklist_export_only_includes_source_ips() -> None:
+    from backend.exports import build_blocklist
+
+    output = build_blocklist(
+        {
+            "id": 42,
+            "source_ip": "10.10.10.10",
+            "risk_score": 80,
+            "risk_tier": "high",
+            "iocs": {
+                "ips": ["10.10.10.10", "10.10.10.20", "8.8.8.8"],
+                "urls": ["http://evil.test/payload.sh"],
+            },
+        }
+    )
+    ipv4_section = output.split("# IPv4 Addresses", 1)[1].split("# URLs", 1)[0]
+    assert "10.10.10.10" in ipv4_section
+    assert "10.10.10.20" not in ipv4_section
+    assert "8.8.8.8" not in ipv4_section
+
+
+def test_login_audit_global_rate_limit_and_utf8_pin(
+    api_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Non-ASCII PIN/password must return 401 (never 500)
+    assert api_client.post("/api/auth/login", json={"pin": "é123"}).status_code == 401
+    assert (
+        api_client.post(
+            "/api/auth/login", json={"username": "analyst", "password": "pässwörd"}
+        ).status_code
+        == 401
+    )
+
+    # Successful login + audit check (never stores raw PIN/password)
+    analyst_headers = _login_headers(
+        api_client, username="analyst", password="hmg-analyst-2026"
+    )
+    audit = api_client.get("/api/audit", headers=analyst_headers).json()
+    actions = [r["action"] for r in audit]
+    assert "login_failed" in actions
+    assert "login_succeeded" in actions
+    assert "é123" not in str(audit)
+    assert "pässwörd" not in str(audit)
+    assert "hmg-analyst-2026" not in str(audit)
+
+    # Global failed-login rate limit applies to non-loopback requests, exempts loopback
+    main_module.reset_login_rate_limiter()
+    monkeypatch.setattr(main_module, "GLOBAL_LOGIN_RATE_LIMIT_MAX_FAILURES", 3)
+    for _ in range(3):
+        resp = api_client.post("/api/auth/login", json={"pin": "9999"})
+        assert resp.status_code == 401
+
+    # Next request from non-loopback testclient hits global 429
+    assert api_client.post("/api/auth/login", json={"pin": "1234"}).status_code == 429
+
+    # Loopback request (127.0.0.1) is exempt from the global lock-out
+    from starlette.requests import Request as StarletteRequest
+
+    loopback_req = StarletteRequest(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/auth/login",
+            "headers": [],
+            "client": ("127.0.0.1", 40000),
+        }
+    )
+    res = asyncio.run(main_module.login(main_module.LoginRequest(pin="1234"), loopback_req))
+    assert res["role"] == "owner"
 
 
 

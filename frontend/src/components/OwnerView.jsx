@@ -120,6 +120,9 @@ function getOwnerIncidentPresentation(incident) {
 }
 
 function translateRuleChips(incident) {
+  if (Array.isArray(incident?.behavior_chips) && incident.behavior_chips.length > 0) {
+    return incident.behavior_chips
+  }
   const chips = []
   const ruleIds = new Set((incident.risk_breakdown || []).map((r) => r.rule_id))
   if (ruleIds.has('http_sensitive_path') || ruleIds.has('http_multiple_probes')) {
@@ -131,7 +134,9 @@ function translateRuleChips(incident) {
   if (ruleIds.has('smb_share_probe')) {
     chips.push('Searched Shared Folders')
   }
-  if (ruleIds.has('redis_probe')) {
+  if (ruleIds.has('redis_destructive_command')) {
+    chips.push('Tried to Wipe or Reconfigure Database')
+  } else if (ruleIds.has('redis_probe')) {
     chips.push('Probed Internal Database')
   }
   if (chips.length === 0) {
@@ -143,6 +148,9 @@ function translateRuleChips(incident) {
 function translateEventPlain(ev) {
   const svc = String(ev.honeypot_service || '')
   const type = String(ev.event_type || '')
+  if (type === 'connect_only') {
+    return 'Briefly checked whether a decoy port was open without sending commands.'
+  }
   if (type === 'ssh_login_attempt') {
     return 'Tried to sign in with remote-control access on a decoy device.'
   }
@@ -175,7 +183,10 @@ function OwnerReplayScrubber({ incident, activelyBlocked, onReplayStateChange })
     fetchIncidentDetail(incidentId)
       .then((detail) => {
         if (!cancelled) {
-          setTimeline(detail.timeline || [])
+          const replayable = (detail.timeline || []).filter(
+            (ev) => ev?.event_type !== 'connect_only',
+          )
+          setTimeline(replayable)
           setStep(0)
         }
       })

@@ -93,7 +93,7 @@ export function buildReplayState({
   const currentProtocol = resolveEventProtocol(currentEvent)
   const isQuarantined =
     incident.status === 'auto_quarantined' || incident.status === 'quarantined'
-  const enforced = isQuarantined && incident.enforced !== false
+  const enforced = isQuarantined && incident.enforced === true
   const isFinalBlocked =
     enforced && stepCount > 0 && safeIdx === stepCount - 1
 
