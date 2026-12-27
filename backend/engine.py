@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import logging
 import re
+import shlex
 import subprocess
+import threading
 import time
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from backend.containment import PROTECTED_SERVER_IP, get_active_rules, quarantine_ip
@@ -23,56 +25,90 @@ MAX_WINDOW_EVENTS = 100
 INGEST_RATE_LIMIT_PER_SOURCE = 60
 INGEST_RATE_LIMIT_WINDOW_SECONDS = 60.0
 
-_INGEST_TIMESTAMPS: dict[str, list[float]] = {}
+_SOURCE_LOCKS_GUARD = threading.Lock()
+_SOURCE_LOCKS: dict[str, threading.Lock] = {}
+
+_INGEST_LOCK = threading.Lock()
+_INGEST_TIMESTAMPS: dict[tuple[str, str, str], list[float]] = {}
 _DROPPED_EVENTS_COUNT = 0
 
 
+def _get_source_lock(source_ip: str) -> threading.Lock:
+    """Return a per-source-IP mutex to serialize correlation and state transitions."""
+    with _SOURCE_LOCKS_GUARD:
+        lock = _SOURCE_LOCKS.get(source_ip)
+        if lock is None:
+            lock = threading.Lock()
+            _SOURCE_LOCKS[source_ip] = lock
+        return lock
+
+
 def reset_ingest_rate_limiter() -> None:
-    """Clear per-source ingestion rate-limit buckets and dropped counter."""
+    """Clear per-bucket ingestion rate-limit state and dropped counter."""
     global _DROPPED_EVENTS_COUNT
-    _INGEST_TIMESTAMPS.clear()
-    _DROPPED_EVENTS_COUNT = 0
+    with _INGEST_LOCK:
+        _INGEST_TIMESTAMPS.clear()
+        _DROPPED_EVENTS_COUNT = 0
 
 
 def get_dropped_events_count() -> int:
-    """Return total events dropped by per-source ingestion rate limiting."""
-    return _DROPPED_EVENTS_COUNT
+    """Return total events dropped by ingestion rate limiting."""
+    with _INGEST_LOCK:
+        return _DROPPED_EVENTS_COUNT
 
 
-def check_ingest_rate_limit(source_ip: str) -> bool:
-    """Return True if ``source_ip`` may ingest an event; increment drop counter otherwise."""
+def check_ingest_rate_limit(
+    source_ip: str,
+    honeypot_service: str = "",
+    event_type: str = "",
+) -> bool:
+    """Return True if ``(source_ip, honeypot_service, event_type)`` may ingest an event."""
     global _DROPPED_EVENTS_COUNT
+    key = (source_ip, honeypot_service, event_type)
     now = time.monotonic()
     cutoff = now - INGEST_RATE_LIMIT_WINDOW_SECONDS
-    if len(_INGEST_TIMESTAMPS) > 1000:
-        stale_ips = [
-            ip
-            for ip, stamps in _INGEST_TIMESTAMPS.items()
-            if not any(ts > cutoff for ts in stamps)
-        ]
-        for ip in stale_ips:
-            del _INGEST_TIMESTAMPS[ip]
-    recent = [ts for ts in _INGEST_TIMESTAMPS.get(source_ip, []) if ts > cutoff]
-    if len(recent) >= INGEST_RATE_LIMIT_PER_SOURCE:
-        _INGEST_TIMESTAMPS[source_ip] = recent
-        _DROPPED_EVENTS_COUNT += 1
-        return False
-    recent.append(now)
-    _INGEST_TIMESTAMPS[source_ip] = recent
-    return True
+    with _INGEST_LOCK:
+        if len(_INGEST_TIMESTAMPS) > 1000:
+            stale_keys = [
+                bucket
+                for bucket, stamps in _INGEST_TIMESTAMPS.items()
+                if not any(ts > cutoff for ts in stamps)
+            ]
+            for bucket in stale_keys:
+                del _INGEST_TIMESTAMPS[bucket]
+        recent = [ts for ts in _INGEST_TIMESTAMPS.get(key, []) if ts > cutoff]
+        if len(recent) >= INGEST_RATE_LIMIT_PER_SOURCE:
+            _INGEST_TIMESTAMPS[key] = recent
+            _DROPPED_EVENTS_COUNT += 1
+            return False
+        recent.append(now)
+        _INGEST_TIMESTAMPS[key] = recent
+        return True
 HTTP_SENSITIVE_PATHS = frozenset(
     {"/admin", "/login", "/.env", "/backup.sql", "/api/patients"}
 )
 SSH_RECON_PREFIXES = (
     "cat /etc/passwd",
+    "cat /etc/shadow",
     "wget",
     "curl",
     "uname",
     "ps aux",
     "ifconfig",
     "ip a",
+    "nc",
+    "ssh",
+    "id",
+)
+SSH_RECON_BINARIES = frozenset(
+    {"wget", "curl", "uname", "ifconfig", "nc", "ncat", "netcat", "ssh", "id"}
+)
+REDIS_DESTRUCTIVE_VERBS = frozenset(
+    {"CONFIG SET", "SLAVEOF", "REPLICAOF", "FLUSHALL", "FLUSHDB"}
 )
 
+SHELL_SEP_RE = re.compile(r"(?:&&|\|\||;|\|)")
+ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 
@@ -118,25 +154,85 @@ def _is_http_event(event: dict[str, Any]) -> bool:
     return _event_protocol_family(event) == "http"
 
 
-def _is_ssh_recon_command(command: str) -> bool:
-    lowered = command.strip().lower()
-    if not lowered:
+def _has_smb_shares(event: dict[str, Any]) -> bool:
+    if _event_protocol_family(event) != "smb":
         return False
-    if "cat /etc/passwd" in lowered:
-        return True
-    return any(
-        lowered == prefix or lowered.startswith(prefix + " ")
-        for prefix in SSH_RECON_PREFIXES
+    shares = (event.get("details") or {}).get("shares")
+    return isinstance(shares, list) and any(
+        isinstance(share, str) and share.strip() for share in shares
     )
+
+
+def _is_destructive_redis_event(event: dict[str, Any]) -> bool:
+    details = event.get("details") or {}
+    raw_cmd = " ".join(str(details.get("command", "")).upper().split())
+    if not raw_cmd:
+        return False
+    subcmd = str(details.get("subcommand", "")).upper().strip()
+    if raw_cmd in REDIS_DESTRUCTIVE_VERBS:
+        return True
+    if raw_cmd == "CONFIG" and subcmd == "SET":
+        return True
+    return any(raw_cmd.startswith(f"{verb} ") for verb in REDIS_DESTRUCTIVE_VERBS)
+
+
+def _split_shell_segments(command: str) -> list[list[str]]:
+    segments: list[list[str]] = []
+    for raw_seg in SHELL_SEP_RE.split(command):
+        seg = raw_seg.strip()
+        if not seg:
+            continue
+        try:
+            tokens = shlex.split(seg)
+        except ValueError:
+            tokens = seg.split()
+        while tokens and ENV_ASSIGN_RE.match(tokens[0]):
+            tokens = tokens[1:]
+        if tokens:
+            segments.append(tokens)
+    return segments
+
+
+def _segment_basename(token: str) -> str:
+    return PurePosixPath(token.strip()).name.lower()
+
+
+def _is_ssh_recon_command(command: str) -> bool:
+    if not command or not command.strip():
+        return False
+    for tokens in _split_shell_segments(command):
+        base = _segment_basename(tokens[0])
+        args = [tok.lower() for tok in tokens[1:]]
+        if base in SSH_RECON_BINARIES:
+            return True
+        if base == "cat" and any(
+            "/etc/passwd" in arg or "/etc/shadow" in arg for arg in args
+        ):
+            return True
+        if base == "ps" and any(
+            arg in ("aux", "-aux", "ef", "-ef") for arg in args
+        ):
+            return True
+        if base == "ip" and args and args[0] in ("a", "addr", "address"):
+            return True
+    return False
 
 
 def _ssh_command_mitre(commands: list[str]) -> tuple[str, str, str]:
     """Return ATT&CK v20.1 (technique_id, technique_name, tactic) for SSH commands."""
-    lowered = [c.strip().lower() for c in commands]
-    if any(c.startswith(("wget", "curl")) for c in lowered):
-        return ("T1105", "Ingress Tool Transfer", "Command and Control")
-    if any("cat /etc/passwd" in c for c in lowered):
-        return ("T1087", "Account Discovery", "Discovery")
+    for cmd in commands:
+        for tokens in _split_shell_segments(cmd):
+            base = _segment_basename(tokens[0])
+            if base in ("wget", "curl"):
+                return ("T1105", "Ingress Tool Transfer", "Command and Control")
+    for cmd in commands:
+        for tokens in _split_shell_segments(cmd):
+            base = _segment_basename(tokens[0])
+            args = [tok.lower() for tok in tokens[1:]]
+            if base == "cat" and any(
+                "/etc/passwd" in arg or "/etc/shadow" in arg for arg in args
+            ):
+                return ("T1087", "Account Discovery", "Discovery")
     return ("T1059", "Command and Scripting Interpreter", "Execution")
 
 
@@ -208,11 +304,7 @@ def evaluate_risk(events: list[dict[str, Any]]) -> tuple[int, list[dict[str, Any
             }
         )
 
-    smb_hit = any(
-        ev.get("event_type") == "smb_probe"
-        or str(ev.get("honeypot_service", "")).lower() == "smb_decoy"
-        for ev in events
-    )
+    smb_hit = any(_has_smb_shares(ev) for ev in events)
     if smb_hit:
         triggered.append(
             {
@@ -232,11 +324,25 @@ def evaluate_risk(events: list[dict[str, Any]]) -> tuple[int, list[dict[str, Any
         or str(ev.get("honeypot_service", "")).lower() == "redis_decoy"
     ]
     if redis_events:
+        has_redis_destructive = any(
+            _is_destructive_redis_event(ev) for ev in redis_events
+        )
         has_redis_auth = any(
             str((ev.get("details") or {}).get("command", "")).upper() == "AUTH"
             or (ev.get("details") or {}).get("password_redacted") is True
             for ev in redis_events
         )
+        if has_redis_destructive:
+            triggered.append(
+                {
+                    "rule_id": "redis_destructive_command",
+                    "points": 70,
+                    "reason": "Issued destructive or replication-tampering Redis command",
+                    "mitre_id": "T1485",
+                    "mitre_name": "Data Destruction",
+                    "mitre_tactic": "Impact",
+                }
+            )
         if has_redis_auth:
             triggered.append(
                 {
@@ -248,7 +354,7 @@ def evaluate_risk(events: list[dict[str, Any]]) -> tuple[int, list[dict[str, Any
                     "mitre_tactic": "Credential Access",
                 }
             )
-        else:
+        elif not has_redis_destructive:
             triggered.append(
                 {
                     "rule_id": "redis_probe",
@@ -265,6 +371,7 @@ def evaluate_risk(events: list[dict[str, Any]]) -> tuple[int, list[dict[str, Any
             proto
             for ev in events
             if (proto := _event_protocol_family(ev)) is not None
+            and (proto != "smb" or _has_smb_shares(ev))
         }
     )
     if len(distinct_protocols) >= 2:
@@ -377,7 +484,9 @@ def build_owner_summary(
     if "smb_share_probe" in rule_ids:
         behaviors.append("searched for shared billing folders")
 
-    if "redis_probe" in rule_ids:
+    if "redis_destructive_command" in rule_ids:
+        behaviors.append("tried to alter or wipe the internal cache service")
+    elif "redis_probe" in rule_ids:
         behaviors.append("probed the internal cache service")
 
     if not behaviors:
@@ -526,6 +635,14 @@ def process_event(
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Persist an inbound honeypot event, correlate window, score, and apply policy."""
+    with _get_source_lock(event.source_ip):
+        return _process_event_locked(event, db_path=db_path)
+
+
+def _process_event_locked(
+    event: HoneypotEventIn,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
     now_iso = utc_now_iso()
     event_ts = normalize_utc_iso(event.timestamp)
     event_dt = _parse_utc_dt(event_ts)
@@ -576,18 +693,42 @@ def process_event(
 
             window_rows = conn.execute(
                 """
-                SELECT e.* FROM events e
-                LEFT JOIN incidents i ON e.incident_id = i.id
-                WHERE e.source_ip = ?
-                  AND e.timestamp >= ?
-                  AND e.timestamp <= ?
-                  AND (e.incident_id IS NULL OR i.status NOT IN ('released', 'dismissed'))
-                ORDER BY e.timestamp DESC, e.id DESC
-                LIMIT ?
+                WITH scoped AS (
+                    SELECT
+                        e.id, e.timestamp, e.source_ip, e.source_port, e.target_ip,
+                        e.target_port, e.protocol, e.honeypot_service, e.event_type,
+                        e.severity, e.details_json, e.incident_id,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY e.honeypot_service, e.event_type
+                            ORDER BY e.timestamp ASC, e.id ASC
+                        ) AS rn_asc,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY e.honeypot_service, e.event_type
+                            ORDER BY e.timestamp DESC, e.id DESC
+                        ) AS rn_desc
+                    FROM events e
+                    LEFT JOIN incidents i ON e.incident_id = i.id
+                    WHERE e.source_ip = ?
+                      AND e.timestamp >= ?
+                      AND e.timestamp <= ?
+                      AND (e.incident_id IS NULL OR i.status NOT IN ('released', 'dismissed'))
+                )
+                SELECT
+                    id, timestamp, source_ip, source_port, target_ip, target_port,
+                    protocol, honeypot_service, event_type, severity, details_json,
+                    incident_id
+                FROM (
+                    SELECT * FROM scoped
+                    ORDER BY
+                        CASE WHEN rn_asc = 1 OR rn_desc = 1 THEN 0 ELSE 1 END ASC,
+                        timestamp DESC,
+                        id DESC
+                    LIMIT ?
+                )
+                ORDER BY timestamp ASC, id ASC
                 """,
                 (event.source_ip, window_start_iso, event_ts, MAX_WINDOW_EVENTS),
             ).fetchall()
-            window_rows.reverse()
             correlated_events = [_row_to_event_dict(r) for r in window_rows]
 
             open_incident = conn.execute(
@@ -632,21 +773,25 @@ def process_event(
         if enforced_before is not None
         else False
     )
+    existing_is_quarantined = (
+        open_incident is not None
+        and open_incident["status"] in ("auto_quarantined", "quarantined")
+    )
     should_attempt_quarantine = False
 
     # 3-tier policy: noise (0-39) is logged as an incident for Detective View,
     # filtered out when GET /api/incidents?view=owner is requested.
-    # If risk is high and auto_block is ON, always ensure enforcement when the
-    # IP is not currently in the live set (including after manual block expiry).
-    if risk_tier == "high" and auto_block and (
-        enforced_before is None or not is_currently_enforced
-    ):
+    # Never downgrade an actively enforced block back to pending_approval.
+    if is_currently_enforced:
+        target_status = (
+            open_incident["status"]
+            if existing_is_quarantined
+            else "auto_quarantined"
+        )
+    elif risk_tier == "high" and auto_block:
         target_status = "auto_quarantined"
         should_attempt_quarantine = True
-    elif open_incident is not None and open_incident["status"] in (
-        "auto_quarantined",
-        "quarantined",
-    ):
+    elif existing_is_quarantined:
         target_status = open_incident["status"]
     else:
         target_status = "pending_approval"
@@ -680,7 +825,14 @@ def process_event(
                 exc,
             )
             blocking_failed = not isinstance(exc, ValueError)
-            target_status = "pending_approval"
+            if is_currently_enforced or existing_is_quarantined:
+                target_status = (
+                    open_incident["status"]
+                    if existing_is_quarantined
+                    else "auto_quarantined"
+                )
+            else:
+                target_status = "pending_approval"
             owner_summary = build_owner_summary(
                 event.source_ip,
                 iocs,
@@ -705,6 +857,33 @@ def process_event(
     conn2 = get_connection(db_path)
     try:
         with conn2:
+            # Re-check inside write transaction so concurrent manual_quarantine
+            # never triggers a duplicate open incident or status downgrade.
+            latest_open = conn2.execute(
+                """
+                SELECT * FROM incidents
+                WHERE source_ip = ?
+                  AND status IN ('pending_approval', 'auto_quarantined', 'quarantined')
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (event.source_ip,),
+            ).fetchone()
+            if latest_open is not None:
+                open_incident = latest_open
+                if (
+                    open_incident["status"] in ("auto_quarantined", "quarantined")
+                    and target_status == "pending_approval"
+                ):
+                    target_status = open_incident["status"]
+                    owner_summary = build_owner_summary(
+                        event.source_ip,
+                        iocs,
+                        risk_breakdown,
+                        target_status,
+                        risk_tier=risk_tier,
+                    )
+
             if open_incident is None:
                 first_seen = correlated_events[0]["timestamp"]
                 decided_by = (

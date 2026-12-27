@@ -108,6 +108,9 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE INDEX IF NOT EXISTS idx_events_source_ts ON events(source_ip, timestamp);
 CREATE INDEX IF NOT EXISTS idx_events_incident ON events(incident_id);
 CREATE INDEX IF NOT EXISTS idx_incidents_source_status ON incidents(source_ip, status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_one_open_per_ip
+    ON incidents(source_ip)
+    WHERE status IN ('pending_approval', 'auto_quarantined', 'quarantined');
 CREATE INDEX IF NOT EXISTS idx_quarantines_ip ON quarantines(ip_address);
 
 CREATE TRIGGER IF NOT EXISTS prevent_audit_update

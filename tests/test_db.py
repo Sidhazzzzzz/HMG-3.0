@@ -219,3 +219,52 @@ def test_models_enforce_utc_iso_timestamps_and_explicit_statuses() -> None:
     assert settings.auto_quarantine is False
     assert settings.quarantine_threshold == 3
 
+
+def test_partial_unique_index_prevents_duplicate_open_incidents_per_ip(
+    temp_db: Path,
+) -> None:
+    conn = get_connection()
+    try:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO incidents (
+                    source_ip, status, severity, reason, event_count, first_seen, last_seen
+                )
+                VALUES ('10.10.10.10', 'pending_approval', 'medium', 'first', 1,
+                        '2026-12-27T09:00:00Z', '2026-12-27T09:00:00Z')
+                """
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO incidents (
+                        source_ip, status, severity, reason, event_count, first_seen, last_seen
+                    )
+                    VALUES ('10.10.10.10', 'auto_quarantined', 'high', 'dup', 2,
+                            '2026-12-27T09:00:01Z', '2026-12-27T09:00:01Z')
+                    """
+                )
+
+        # Once released, a new open incident for the same IP is allowed
+        with conn:
+            conn.execute(
+                "UPDATE incidents SET status = 'released' WHERE source_ip = '10.10.10.10'"
+            )
+            conn.execute(
+                """
+                INSERT INTO incidents (
+                    source_ip, status, severity, reason, event_count, first_seen, last_seen
+                )
+                VALUES ('10.10.10.10', 'pending_approval', 'medium', 'reopen', 1,
+                        '2026-12-27T09:05:00Z', '2026-12-27T09:05:00Z')
+                """
+            )
+        rows = conn.execute(
+            "SELECT status FROM incidents WHERE source_ip = '10.10.10.10' ORDER BY id"
+        ).fetchall()
+        assert [r["status"] for r in rows] == ["released", "pending_approval"]
+    finally:
+        conn.close()
+
