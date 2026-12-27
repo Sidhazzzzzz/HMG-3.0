@@ -61,6 +61,7 @@ from backend.db import (
 )
 from backend.devices import resolve_friendly_name
 from backend.engine import (
+    _is_destructive_redis_event,
     analyze_incident_events,
     check_ingest_rate_limit,
     get_auto_block_enabled,
@@ -631,7 +632,17 @@ async def ingest_event(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Event ingestion is restricted to loopback addresses",
         )
-    if event.event_type != "redis_destructive" and not check_ingest_rate_limit(
+    is_destructive_redis = (
+        event.event_type == "redis_destructive"
+        or (
+            (
+                event.honeypot_service.lower() == "redis_decoy"
+                or event.event_type.lower() == "redis_probe"
+            )
+            and _is_destructive_redis_event({"details": event.details})
+        )
+    )
+    if not is_destructive_redis and not check_ingest_rate_limit(
         event.source_ip, event.honeypot_service, event.event_type
     ):
         raise HTTPException(

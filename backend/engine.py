@@ -663,6 +663,13 @@ def _process_event_locked(
     mac_address = lookup_mac_address(event.source_ip)
     friendly_name = resolve_friendly_name(event.source_ip)
 
+    normalized_event_type = event.event_type
+    if (
+        event.honeypot_service.lower() == "redis_decoy"
+        or event.event_type.lower() == "redis_probe"
+    ) and _is_destructive_redis_event({"details": event.details}):
+        normalized_event_type = "redis_destructive"
+
     conn = get_connection(db_path)
     try:
         with conn:
@@ -694,7 +701,7 @@ def _process_event_locked(
                     event.target_port,
                     event.protocol,
                     event.honeypot_service,
-                    event.event_type,
+                    normalized_event_type,
                     event.severity,
                     canonical_json(event.details),
                 ),

@@ -2269,4 +2269,129 @@ def test_concurrent_manual_release_does_not_resurrect_incident(
         conn.close()
 
 
+def test_redis_probe_flushall_normalized_and_survives_110_ping_flood(
+    api_client: TestClient,
+) -> None:
+    from backend.db import get_connection
+    from backend.engine import process_event
+    from backend.models import HoneypotEventIn
+
+    analyst_headers = _login_headers(
+        api_client, username="analyst", password="hmg-analyst-2026"
+    )
+    api_client.post(
+        "/api/protection", headers=analyst_headers, json={"auto_block": False}
+    )
+
+    ip = "10.10.10.165"
+    # PING -> FLUSHALL (sent with event_type="redis_probe") -> 110 PINGs
+    process_event(
+        HoneypotEventIn(
+            source_ip=ip,
+            source_port=63000,
+            target_ip="10.10.10.1",
+            target_port=6379,
+            honeypot_service="redis_decoy",
+            event_type="redis_probe",
+            details={"command": "PING", "arg_count": 0},
+            timestamp="2026-12-27T17:30:00Z",
+        )
+    )
+    flush_res = process_event(
+        HoneypotEventIn(
+            source_ip=ip,
+            source_port=63001,
+            target_ip="10.10.10.1",
+            target_port=6379,
+            honeypot_service="redis_decoy",
+            event_type="redis_probe",
+            details={"command": "FLUSHALL", "arg_count": 0},
+            timestamp="2026-12-27T17:30:05Z",
+        )
+    )
+    assert flush_res["risk_tier"] == "high"
+    assert flush_res["risk_score"] >= 70
+
+    conn = get_connection()
+    try:
+        stored_type = conn.execute(
+            "SELECT event_type FROM events WHERE id = ?",
+            (flush_res["event_id"],),
+        ).fetchone()[0]
+        assert stored_type == "redis_destructive"
+
+        with conn:
+            for i in range(110):
+                mm = 30 + ((i + 10) // 60)
+                ss = (i + 10) % 60
+                conn.execute(
+                    """
+                    INSERT INTO events (
+                        timestamp, source_ip, source_port, target_ip, target_port,
+                        protocol, honeypot_service, event_type, severity,
+                        details_json, incident_id
+                    )
+                    VALUES (?, ?, ?, '10.10.10.1', 6379, 'tcp',
+                            'redis_decoy', 'redis_probe', 'high',
+                            '{"command":"PING","arg_count":0}', NULL)
+                    """,
+                    (f"2026-12-27T17:{mm:02d}:{ss:02d}Z", ip, 63100 + i),
+                )
+    finally:
+        conn.close()
+
+    # Also verify /api/events bypasses rate limiting when redis_probe carries FLUSHALL
+    after_flood = api_client.post(
+        "/api/events",
+        headers=INGEST_HEADERS,
+        json={
+            "source_ip": ip,
+            "source_port": 63999,
+            "target_ip": "10.10.10.1",
+            "target_port": 6379,
+            "honeypot_service": "redis_decoy",
+            "event_type": "redis_probe",
+            "details": {"command": "PING", "arg_count": 0},
+            "timestamp": "2026-12-27T17:32:30Z",
+        },
+    )
+    assert after_flood.status_code == 201
+    assert after_flood.json()["risk_tier"] == "high"
+    assert after_flood.json()["risk_score"] >= 70
+    assert after_flood.json()["incident"]["status"] == "pending_approval"
+
+    # Rate-limit bypass for redis_probe carrying FLUSHALL
+    ip_rl = "10.10.10.166"
+    for i in range(60):
+        api_client.post(
+            "/api/events",
+            headers=INGEST_HEADERS,
+            json={
+                "source_ip": ip_rl,
+                "source_port": 64000 + i,
+                "target_ip": "10.10.10.1",
+                "target_port": 6379,
+                "honeypot_service": "redis_decoy",
+                "event_type": "redis_probe",
+                "details": {"command": "PING", "arg_count": 0},
+            },
+        )
+    bypass = api_client.post(
+        "/api/events",
+        headers=INGEST_HEADERS,
+        json={
+            "source_ip": ip_rl,
+            "source_port": 64099,
+            "target_ip": "10.10.10.1",
+            "target_port": 6379,
+            "honeypot_service": "redis_decoy",
+            "event_type": "redis_probe",
+            "details": {"command": "FLUSHALL", "arg_count": 0},
+        },
+    )
+    assert bypass.status_code == 201
+    assert bypass.json()["risk_tier"] == "high"
+    assert bypass.json()["risk_score"] >= 70
+
+
 
