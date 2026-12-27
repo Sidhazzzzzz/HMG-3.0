@@ -162,9 +162,12 @@ def verify_token(token: str) -> dict[str, Any]:
         raise ValueError("Malformed token")
 
     header_b64, payload_b64, sig_b64 = parts
-    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    try:
+        signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ValueError("Malformed token") from exc
     expected_sig = _sign(signing_input)
-    if not hmac.compare_digest(sig_b64, expected_sig):
+    if not hmac.compare_digest(sig_b64.encode("utf-8"), expected_sig.encode("utf-8")):
         raise ValueError("Invalid token signature")
 
     try:
@@ -271,7 +274,9 @@ def verify_ingest_key(
         return "system:honeypot"
 
     expected = get_ingest_key()
-    if x_hmg_ingest_key is None or not hmac.compare_digest(x_hmg_ingest_key, expected):
+    if x_hmg_ingest_key is None or not hmac.compare_digest(
+        x_hmg_ingest_key.encode("utf-8"), expected.encode("utf-8")
+    ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing X-HMG-Ingest-Key header",

@@ -2053,4 +2053,45 @@ def test_concurrent_process_event_and_manual_quarantine_no_integrity_error(
             conn.close()
 
 
+def test_non_ascii_bearer_token_and_ingest_key_return_401(
+    api_client: TestClient,
+) -> None:
+    from fastapi import HTTPException
+
+    from backend.auth import verify_ingest_key, verify_token
+
+    # Non-ASCII signing input & signature raise ValueError (mapped to 401 by get_current_user)
+    with pytest.raises(ValueError, match="Malformed token"):
+        verify_token("héader.pàyload.sig")
+    with pytest.raises(ValueError, match="Invalid token signature"):
+        verify_token("hdr.pld.síg")
+
+    # Non-ASCII ingest key raises HTTP 401 (never TypeError / 500)
+    with pytest.raises(HTTPException) as exc_info:
+        verify_ingest_key(x_hmg_ingest_key="kéy-non-ascii")
+    assert exc_info.value.status_code == 401
+
+    # End-to-end HTTP check with raw latin-1 non-ASCII header bytes -> 401 (not 500)
+    bearer_resp = api_client.get(
+        "/api/auth/me",
+        headers=[(b"authorization", b"Bearer hdr.pld.s\xe9g")],
+    )
+    assert bearer_resp.status_code == 401
+
+    ingest_resp = api_client.post(
+        "/api/events",
+        headers=[(b"x-hmg-ingest-key", b"k\xe9y-non-ascii")],
+        json={
+            "source_ip": "10.10.10.10",
+            "source_port": 59999,
+            "target_ip": "10.10.10.1",
+            "target_port": 8088,
+            "honeypot_service": "http_decoy",
+            "event_type": "http_probe",
+            "details": {"method": "GET", "path": "/"},
+        },
+    )
+    assert ingest_resp.status_code == 401
+
+
 

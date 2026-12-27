@@ -192,7 +192,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="HMG 3.0 Gateway API",
-    version="3.0.0",
+    version="3.0.1",
     lifespan=lifespan,
 )
 
