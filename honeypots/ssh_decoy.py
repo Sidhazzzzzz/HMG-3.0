@@ -22,11 +22,34 @@ SHELL_PROMPT = "root@clinic-nas:~# "
 MAX_COMMAND_LEN = 256
 
 _INLINE_CRED_PATTERNS = (
-    re.compile(r"(?i)(--(?:password|passwd|pwd|token|secret|api[-_]?key)=)(\S+)"),
-    re.compile(r"(?i)(--(?:password|passwd|pwd|token|secret|api[-_]?key)\s+)(\S+)"),
-    re.compile(r"(?i)(\b(?:mysql|mariadb|sshpass|redis-cli)\b[^\n]*?\s-p)(\S+)"),
+    # chpasswd input: echo/printf user:secret | [sudo] chpasswd
+    re.compile(
+        r"(?i)(\b(?:echo|printf)\s+(?:-[ne]+\s+)?(['\"])[^:\s'\"]+:)"
+        r"(?:[^'\"\\]|\\(?!n))+"
+        r"((?:\\n)?\2\s*\|\s*(?:sudo\s+)?chpasswd\b)"
+    ),
+    re.compile(
+        r"(?i)(\b(?:echo|printf)\s+(?:-[ne]+\s+)?[^:\s'\"]+:)"
+        r"([^\s|]+)"
+        r"(\s*\|\s*(?:sudo\s+)?chpasswd\b)"
+    ),
+    # --password=val / --password val / --user user:pw
+    re.compile(r"(?i)(--(?:password|passwd|pwd|pass|pin|pw|token|secret|api[-_]?key)=)(?:'[^']*'|\"[^\"]*\"|\S+)"),
+    re.compile(r"(?i)(--(?:password|passwd|pwd|pass|pin|pw|token|secret|api[-_]?key)\s+)(?:'[^']*'|\"[^\"]*\"|\S+)"),
+    re.compile(r"(?i)(--user(?:=|\s+)(['\"]?)[^:\s'\"]+:)([^'\"\s]+)(\2)"),
+    # curl -u user:pw (with or without space)
+    re.compile(r"(?i)(\bcurl\b[^\n]*?\s-u\s*(['\"]?)[^:\s'\"]+:)([^'\"\s]+)(\2)"),
+    # sshpass / mysql / mariadb / redis-cli -p<pw> or -p <pw>
+    re.compile(r"(?i)(\b(?:mysql|mariadb|sshpass|redis-cli)\b[^\n]*?\s-p\s*)(?:'[^']*'|\"[^\"]*\"|\S+)"),
+    # user:pw@host — preserve @host
+    re.compile(r"([A-Za-z0-9._-]+:)([^\s/@'\"]+)(@)"),
+    # Bearer / Basic auth headers
     re.compile(r"(?i)(\b(?:bearer|basic)\s+)([A-Za-z0-9._~+/=-]+)"),
-    re.compile(r"(?i)(\b(?:password|passwd|pwd|token|access_token|client_secret|api_key|secret)=)(\S+)"),
+    # ENV / KEY=val secret assignments (e.g. export AWS_SECRET_ACCESS_KEY=..., DB_PASS=..., APP_PIN=...)
+    re.compile(
+        r"(?i)(\b[A-Za-z0-9_]*(?:password|passwd|pwd|pass|pin|pw|apikey|api[-_]?key|secret|token|auth|credential)[A-Za-z0-9_]*=)"
+        r"(?:'[^']*'|\"[^\"]*\"|\S+)"
+    ),
 )
 
 
@@ -34,7 +57,12 @@ def redact_ssh_command(command: str) -> str:
     """Redact inline credentials and cap command length before telemetry emission."""
     cleaned = command[:MAX_COMMAND_LEN]
     for pattern in _INLINE_CRED_PATTERNS:
-        cleaned = pattern.sub(r"\1[REDACTED]", cleaned)
+        if pattern.groups == 4:
+            cleaned = pattern.sub(r"\1[REDACTED]\4", cleaned)
+        elif pattern.groups == 3:
+            cleaned = pattern.sub(r"\1[REDACTED]\3", cleaned)
+        else:
+            cleaned = pattern.sub(r"\1[REDACTED]", cleaned)
     return cleaned
 
 FAKE_ETC_PASSWD = (

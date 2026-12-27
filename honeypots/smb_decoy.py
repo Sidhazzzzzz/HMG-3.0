@@ -86,8 +86,32 @@ async def start_smb_decoy(
                     reader.read(MAX_READ_BYTES),
                     timeout=READ_TIMEOUT_SECONDS,
                 )
-            except asyncio.TimeoutError:
+            except (asyncio.TimeoutError, ConnectionResetError, OSError):
                 data = b""
+
+            if not data:
+                logger.info(
+                    "SMB connect-only probe from %s:%s bytes=0",
+                    source_ip,
+                    source_port,
+                )
+                event = HoneypotEventIn(
+                    source_ip=source_ip,
+                    source_port=source_port,
+                    target_ip=bind_host,
+                    target_port=target_port,
+                    protocol="tcp",
+                    honeypot_service="smb_decoy",
+                    event_type="connect_only",
+                    severity="low",
+                    details={
+                        "protocol": "TCP",
+                        "bytes_received": 0,
+                        "shares": [],
+                    },
+                )
+                await common.emit_event(event)
+                return
 
             protocol_label, shares = extract_smb_indicators(data)
             logger.info(

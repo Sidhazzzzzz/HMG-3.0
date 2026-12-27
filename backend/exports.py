@@ -192,8 +192,8 @@ def build_blocklist(incident: dict[str, Any]) -> str:
     raw_ips: list[str] = []
     if incident.get("source_ip"):
         raw_ips.append(str(incident["source_ip"]))
-    if isinstance(iocs.get("ips"), list):
-        raw_ips.extend(str(ip) for ip in iocs["ips"])
+    if isinstance(incident.get("source_ips"), list):
+        raw_ips.extend(str(ip) for ip in incident["source_ips"])
     ips = [ip for ip in _unique_non_empty(raw_ips) if not _is_forbidden_ip(ip)]
 
     raw_urls = iocs.get("urls") if isinstance(iocs.get("urls"), list) else []

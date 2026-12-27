@@ -207,14 +207,14 @@ def test_protection_endpoint_requires_owner_pin_and_audits(
         == 403
     )
 
-    # Disabling without PIN or with wrong PIN is rejected and rate-limited
+    # Disabling without PIN or with wrong PIN is rejected (403) and rate-limited
     assert (
         api_client.post(
             "/api/protection",
             headers=owner_headers,
             json={"auto_block": False},
         ).status_code
-        == 401
+        == 403
     )
     for _ in range(4):
         assert (
@@ -223,7 +223,7 @@ def test_protection_endpoint_requires_owner_pin_and_audits(
                 headers=owner_headers,
                 json={"auto_block": False, "pin": "9999"},
             ).status_code
-            == 401
+            == 403
         )
     assert (
         api_client.post(

@@ -95,12 +95,13 @@ def test_http_decoy_admin_and_env_emit_valid_events(
     assert captured_backend_posts[1][1]["details"]["path"] == "/.env"
     assert captured_backend_posts[1][1]["details"]["status_code"] == 403
     assert captured_backend_posts[2][1]["event_type"] == "http_credential_probe"
-    assert captured_backend_posts[2][1]["details"]["credentials"] == {
-        "username": "admin",
-        "password": "[REDACTED]",
-        "password_redacted": True,
-        "password_length": len("synthetic-test-password"),
+    assert "credentials" not in captured_backend_posts[2][1]["details"]
+    assert captured_backend_posts[2][1]["details"]["submitted_fields"] == {
+        "username": f"<redacted len={len('admin')}>",
+        "password": f"<redacted len={len('synthetic-test-password')}>",
     }
+    assert "synthetic-test-password" not in str(captured_backend_posts[2][1])
+    assert "admin" not in str(captured_backend_posts[2][1]["details"]["submitted_fields"])
 
 
 def test_ssh_shell_simulates_commands_without_host_execution(
@@ -365,15 +366,17 @@ def test_recursive_telemetry_sanitization_and_http_secret_redaction(
 
     assert nested_payload["query_param_keys"] == ["token", "api_key", "page"]
     assert "query_params" not in nested_payload
-    assert nested_payload["credentials"]["nested"]["access_token"] == "[REDACTED]"
-    assert nested_payload["credentials"]["nested"]["client_secret"] == "[REDACTED]"
-    assert nested_payload["credentials"]["nested"]["note"].endswith("...[TRUNCATED]")
-    assert nested_payload["credentials"]["items"][0]["authorization"] == "[REDACTED]"
-    assert nested_payload["credentials"]["items"][1]["passwd"] == "[REDACTED]"
+    assert "credentials" not in nested_payload
+    assert nested_payload["submitted_fields"]["nested"]["access_token"] == "<redacted len=17>"
+    assert nested_payload["submitted_fields"]["nested"]["client_secret"] == "<redacted len=17>"
+    assert nested_payload["submitted_fields"]["nested"]["note"] == "<redacted len=400>"
+    assert nested_payload["submitted_fields"]["items"][0]["authorization"] == "<redacted len=21>"
+    assert nested_payload["submitted_fields"]["items"][1]["passwd"] == "<redacted len=18>"
 
     raw_payload = captured_backend_posts[1][1]["details"]
     assert "raw-unparsed-super-secret-body" not in str(raw_payload)
     assert "credentials" not in raw_payload
+    assert "submitted_fields" not in raw_payload
     assert raw_payload["body_meta"]["content_type"] == "text/plain"
     assert raw_payload["body_meta"]["body_length"] == len(b"raw-unparsed-super-secret-body")
 
@@ -500,3 +503,189 @@ def test_decoy_redaction_edge_cases_across_all_four_services(
     assert "extracted_strings" not in smb_details
     assert "Billing" in smb_details["shares"]
     assert smb_details["bytes_received"] > 0
+
+
+def test_common_sensitive_key_tokens_redact_all_expanded_tokens() -> None:
+    sample = {
+        "pass": "s1",
+        "pin": "1234",
+        "pw": "s2",
+        "apikey": "k1",
+        "x-api-key": "k2",
+        "secret": "s3",
+        "token": "t1",
+        "auth": "a1",
+    }
+    cleaned = common.sanitize_details(sample)
+    for k, raw in sample.items():
+        assert cleaned[k] == "[REDACTED]", f"Key {k!r} was not redacted"
+        assert raw not in str(cleaned)
+
+
+@pytest.mark.parametrize(
+    ("command", "leaked", "must_keep"),
+    [
+        ("sshpass -p spacepass1 ssh root@10.10.20.50", "spacepass1", "10.10.20.50"),
+        ("sshpass -pnospace2 ssh root@10.10.20.50", "nospace2", "10.10.20.50"),
+        ("curl -u admin:curlpw99 http://10.10.20.50/api", "curlpw99", "admin:"),
+        ("curl --user admin:flagpw88 http://10.10.20.50/api", "flagpw88", "admin:"),
+        ("curl --user=admin:eqpw77 http://10.10.20.50/api", "eqpw77", "admin:"),
+        ("http://user:secret@10.10.10.20/payload", "secret", "@10.10.10.20/payload"),
+        ("export AWS_SECRET_ACCESS_KEY=AKIAFAKEKEY999", "AKIAFAKEKEY999", "AWS_SECRET_ACCESS_KEY="),
+        ("export DB_PASS=hunter2secret", "hunter2secret", "DB_PASS="),
+        ("echo user:chpwsec1 | chpasswd", "chpwsec1", "chpasswd"),
+        ("echo 'user:chpwquoted2' | sudo chpasswd", "chpwquoted2", "chpasswd"),
+    ],
+)
+def test_ssh_redact_command_all_leak_patterns(
+    command: str,
+    leaked: str,
+    must_keep: str,
+) -> None:
+    from honeypots.ssh_decoy import redact_ssh_command
+
+    redacted = redact_ssh_command(command)
+    assert leaked not in redacted, f"Leaked {leaked!r} in {redacted!r}"
+    assert "[REDACTED]" in redacted
+    assert must_keep in redacted, f"Lost {must_keep!r} in {redacted!r}"
+
+
+def test_http_decoy_rejects_oversized_body_with_413(
+    captured_backend_posts: list[tuple[str, dict[str, Any]]],
+) -> None:
+    app = create_http_decoy_app(bind_host="10.10.10.1", bind_port=8088)
+    oversized = b"A" * (65 * 1024)
+
+    async def _run() -> int:
+        transport = httpx.ASGITransport(app=app, client=("10.10.10.10", 51300))
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://10.10.10.1:8088",
+        ) as client:
+            resp = await client.post(
+                "/login",
+                content=oversized,
+                headers={"Content-Type": "text/plain"},
+            )
+            return resp.status_code
+
+    status_code = asyncio.run(_run())
+    assert status_code == 413
+    assert captured_backend_posts == []
+
+
+def test_connect_only_probes_emitted_and_score_zero(
+    captured_backend_posts: list[tuple[str, dict[str, Any]]],
+) -> None:
+    from backend.engine import evaluate_risk
+
+    async def _run() -> None:
+        smb_srv = await start_smb_decoy(host="127.0.0.1", port=0)
+        redis_srv = await start_redis_decoy(host="127.0.0.1", port=0)
+        smb_port = smb_srv.sockets[0].getsockname()[1]
+        redis_port = redis_srv.sockets[0].getsockname()[1]
+        try:
+            # Fast TCP connect + immediate close (simulating nmap -sT)
+            _, w1 = await asyncio.open_connection("127.0.0.1", smb_port)
+            w1.close()
+            await w1.wait_closed()
+
+            _, w2 = await asyncio.open_connection("127.0.0.1", redis_port)
+            w2.close()
+            await w2.wait_closed()
+
+            await asyncio.sleep(0.05)
+        finally:
+            smb_srv.close()
+            redis_srv.close()
+            await smb_srv.wait_closed()
+            await redis_srv.wait_closed()
+
+    asyncio.run(_run())
+
+    assert len(captured_backend_posts) == 2
+    by_service = {p["honeypot_service"]: p for _, p in captured_backend_posts}
+    for svc in ("smb_decoy", "redis_decoy"):
+        ev = HoneypotEventIn.model_validate(by_service[svc])
+        assert ev.event_type == "connect_only"
+        assert ev.details["bytes_received"] == 0
+
+    # connect_only alone scores 0
+    score_only, rules_only = evaluate_risk(list(by_service.values()))
+    assert score_only == 0
+    assert rules_only == []
+
+    # connect_only combined with /login must NOT trigger multi-protocol bonus
+    score_combo, rules_combo = evaluate_risk(
+        [
+            *by_service.values(),
+            {
+                "honeypot_service": "http_decoy",
+                "event_type": "http_sensitive_probe",
+                "details": {"method": "GET", "path": "/login"},
+            },
+        ]
+    )
+    assert score_combo == 25
+    assert [r["rule_id"] for r in rules_combo] == ["http_sensitive_path"]
+
+
+def test_redis_decoy_pipelined_commands_config_subcommand_and_http_drop(
+    captured_backend_posts: list[tuple[str, dict[str, Any]]],
+) -> None:
+    async def _run() -> None:
+        server = await start_redis_decoy(host="127.0.0.1", port=0)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            # 1. Pipelined RESP PING + FLUSHALL in a single packet
+            r1, w1 = await asyncio.open_connection("127.0.0.1", port)
+            w1.write(b"*1\r\n$4\r\nPING\r\n*1\r\n$8\r\nFLUSHALL\r\n")
+            await w1.drain()
+            await asyncio.wait_for(r1.read(512), timeout=2.0)
+            w1.close()
+            await w1.wait_closed()
+
+            # 2. CONFIG SET & CONFIG GET (capture subcommand, never values)
+            r2, w2 = await asyncio.open_connection("127.0.0.1", port)
+            w2.write(b"CONFIG SET dir /etc/secretdir\r\nCONFIG GET requirepass\r\n")
+            await w2.drain()
+            await asyncio.wait_for(r2.read(512), timeout=2.0)
+            w2.close()
+            await w2.wait_closed()
+
+            # 3. HTTP requests targeting Redis port must be dropped with zero events
+            for http_payload in (
+                b"GET / HTTP/1.1\r\nHost: 10.10.10.1:6379\r\n\r\n",
+                b"POST / HTTP/1.1\r\nHost: localhost:6379\r\n\r\nFLUSHALL\r\n",
+            ):
+                rh, wh = await asyncio.open_connection("127.0.0.1", port)
+                wh.write(http_payload)
+                await wh.drain()
+                reply = await asyncio.wait_for(rh.read(256), timeout=2.0)
+                assert reply == b""
+                wh.close()
+                await wh.wait_closed()
+
+            await asyncio.sleep(0.05)
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(_run())
+
+    # Only the 4 real Redis commands (PING, FLUSHALL, CONFIG SET, CONFIG GET)
+    assert len(captured_backend_posts) == 4
+    cmds = [p["details"] for _, p in captured_backend_posts]
+    assert cmds[0]["command"] == "PING"
+    assert cmds[1]["command"] == "FLUSHALL"
+    assert captured_backend_posts[1][1]["severity"] == "critical"
+
+    assert cmds[2]["command"] == "CONFIG"
+    assert cmds[2]["subcommand"] == "SET"
+    assert cmds[2]["arg_count"] == 3
+    assert "secretdir" not in str(cmds[2])
+    assert "/etc" not in str(cmds[2])
+
+    assert cmds[3]["command"] == "CONFIG"
+    assert cmds[3]["subcommand"] == "GET"
+    assert "requirepass" not in str(cmds[3])

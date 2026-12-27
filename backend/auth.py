@@ -162,9 +162,12 @@ def verify_token(token: str) -> dict[str, Any]:
         raise ValueError("Malformed token")
 
     header_b64, payload_b64, sig_b64 = parts
-    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    try:
+        signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ValueError("Malformed token") from exc
     expected_sig = _sign(signing_input)
-    if not hmac.compare_digest(sig_b64, expected_sig):
+    if not hmac.compare_digest(sig_b64.encode("utf-8"), expected_sig.encode("utf-8")):
         raise ValueError("Invalid token signature")
 
     try:
@@ -195,13 +198,17 @@ def authenticate_credentials(
 ) -> AuthUser | None:
     """Authenticate either an owner PIN or an analyst username/password."""
     if pin is not None and pin != "":
-        if hmac.compare_digest(pin, get_owner_pin()):
+        if hmac.compare_digest(pin.encode("utf-8"), get_owner_pin().encode("utf-8")):
             return AuthUser(actor="owner:clinic-staff", role="owner")
         return None
 
     if username is not None and password is not None:
-        user_ok = hmac.compare_digest(username, get_analyst_user())
-        pass_ok = hmac.compare_digest(password, get_analyst_password())
+        user_ok = hmac.compare_digest(
+            username.encode("utf-8"), get_analyst_user().encode("utf-8")
+        )
+        pass_ok = hmac.compare_digest(
+            password.encode("utf-8"), get_analyst_password().encode("utf-8")
+        )
         if user_ok and pass_ok:
             return AuthUser(actor=f"analyst:{username}", role="analyst")
         return None
@@ -267,7 +274,9 @@ def verify_ingest_key(
         return "system:honeypot"
 
     expected = get_ingest_key()
-    if x_hmg_ingest_key is None or not hmac.compare_digest(x_hmg_ingest_key, expected):
+    if x_hmg_ingest_key is None or not hmac.compare_digest(
+        x_hmg_ingest_key.encode("utf-8"), expected.encode("utf-8")
+    ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing X-HMG-Ingest-Key header",

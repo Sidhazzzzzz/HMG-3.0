@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from typing import Any
 
 import httpx
@@ -65,19 +66,60 @@ SENSITIVE_KEY_TOKENS = (
     "password",
     "passwd",
     "pwd",
+    "pass",
+    "pin",
+    "pw",
+    "apikey",
+    "api-key",
+    "api_key",
     "secret",
     "token",
-    "api_key",
+    "auth",
     "authorization",
     "access_token",
     "client_secret",
     "credential",
 )
 
+_REDACTED_LEN_RE = re.compile(r"^<redacted len=\d+>$")
+
 
 def _is_sensitive_key(key: str) -> bool:
     lowered = key.lower()
     return any(tok in lowered for tok in SENSITIVE_KEY_TOKENS)
+
+
+def _is_redacted_marker(value: Any) -> bool:
+    return isinstance(value, str) and (
+        value == "[REDACTED]" or bool(_REDACTED_LEN_RE.fullmatch(value))
+    )
+
+
+def _sanitize_submitted_fields(obj: Any, max_depth: int = 4, max_items: int = 50) -> Any:
+    """Allow only field names mapped to lengths or truncation/redacted markers."""
+    if max_depth <= 0 and isinstance(obj, (dict, list, tuple)):
+        return "[TRUNCATED]"
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for idx, (k, v) in enumerate(obj.items()):
+            if idx >= max_items:
+                break
+            out[str(k)[:64]] = _sanitize_submitted_fields(
+                v, max_depth=max_depth - 1, max_items=max_items
+            )
+        return out
+    if isinstance(obj, (list, tuple)):
+        return [
+            _sanitize_submitted_fields(
+                item, max_depth=max_depth - 1, max_items=max_items
+            )
+            for item in obj[:max_items]
+        ]
+    if isinstance(obj, int) and not isinstance(obj, bool):
+        return obj
+    if _is_redacted_marker(obj) or obj == "[TRUNCATED]":
+        return obj
+    return "[REDACTED]"
 
 
 def sanitize_details(
@@ -98,6 +140,12 @@ def sanitize_details(
             key_str = str(k)[:64]
             if key_str in ("password_redacted", "password_length"):
                 cleaned[key_str] = v
+            elif key_str == "submitted_fields" and isinstance(v, dict):
+                cleaned[key_str] = _sanitize_submitted_fields(
+                    v,
+                    max_depth=max_depth - 1,
+                    max_items=max_items,
+                )
             elif key_str.lower() == "credentials" and isinstance(v, dict):
                 cleaned[key_str] = sanitize_details(
                     v,
@@ -106,7 +154,7 @@ def sanitize_details(
                     max_items=max_items,
                 )
             elif _is_sensitive_key(key_str):
-                cleaned[key_str] = "[REDACTED]"
+                cleaned[key_str] = v if _is_redacted_marker(v) else "[REDACTED]"
             else:
                 cleaned[key_str] = sanitize_details(
                     v,

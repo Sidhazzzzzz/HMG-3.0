@@ -79,10 +79,12 @@ flowchart TB
 
 Results from a **100-run sequential Linux namespace lab benchmark** (`Linux 7.0.0-48-generic`, `nftables v1.1.6`) with rotated source IPs (`10.10.10.100–10.10.10.199`), pre-block assertions before each timer start, and expanded benign decoy traffic. Raw per-run rows are in [benchmark_results.csv](benchmark_results.csv).
 
+**Measurement boundary:** `scripts/benchmark.py` posts directly to `/api/events` and measures `trigger_to_block_ms` from event POST to the IP appearing in the `inet hmg_guard @quarantined_ips` `nftables` set (not end-to-end decoy-to-packet-drop latency).
+
 | Mode | Runs / Benign | Min (ms) | p50 (ms) | p95 (ms) | Max (ms) | Enforced | False Positives |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Live Kernel** (`nftables` netns) | 100 / 20 | 226.66 | **311.13** | **381.76** | 419.20 | 100/100 | 0/20 (0%) |
-| **Dry-Run** (in-memory set) | 30 / 20 | 7.33 | 12.90 | 14.37 | 16.37 | 30/30 | 0/20 (0%) |
+| **Live Kernel** (`nftables` netns) | 100 / 20 | 256.98 | **335.19** | **437.41** | 503.47 | 100/100 (missed=0) | 0/20 listed benign scenarios (0.00%) |
+| **Dry-Run** (in-memory set) | 30 / 20 | 7.33 | 12.90 | 14.37 | 16.37 | 30/30 | 0/20 listed benign scenarios (0.00%) |
 
 <details>
 <summary><strong>Tool Compatibility Verification Commands (click to expand)</strong></summary>
@@ -91,8 +93,9 @@ Results from a **100-run sequential Linux namespace lab benchmark** (`Linux 7.0.
 # Run from the attacker namespace against the 4 decoys on 10.10.10.1
 sudo ip netns exec attacker nmap -sT -Pn -p 8088,2222,4450,6379 10.10.10.1
 sudo ip netns exec attacker hydra -l root -p test123 -s 2222 ssh://10.10.10.1
-sudo ip netns exec attacker smbclient //10.10.10.1/Billing -p 4450 -N
 sudo ip netns exec attacker redis-cli -h 10.10.10.1 -p 6379 INFO
+# Note: The SMB decoy (:4450) reads once without completing SMB2 negotiation,
+# so real smbclient/Windows clients do not reach share-name scoring (use raw TCP/UNC probes in lab tests).
 ```
 
 </details>
@@ -102,6 +105,7 @@ sudo ip netns exec attacker redis-cli -h 10.10.10.1 -p 6379 INFO
 - **Server quarantine, not full L2 isolation:** `inet hmg_guard` drops forwarded traffic to `10.10.20.50` and console ports `{8000, 5173}` from quarantined IPs. Direct Layer-2 peer-to-peer traffic between hosts on `10.10.10.0/24` is not blocked without switch-level 802.1X/PVLAN support.
 - **IP-based blocking limitations:** A device that changes its IP address escapes an IP-based block; a LAN host spoofing another IP could trigger a block against a legitimate PC.
 - **Decoy-dependent detection:** Detection requires touching a decoy; direct attacks against `10.10.20.50` bypass decoys.
+- **SMB decoy negotiation scope:** The SMB decoy (`:4450`) reads a single packet without completing SMB2 negotiation, so real `smbclient`/Windows clients do not reach share-name scoring (only raw share-name probes trigger `smb_share_probe`).
 - **Non-standard decoy ports:** Decoys listen on `8088`, `2222`, `4450`, and `6379`, so scans limited to `80/22/445` miss them.
 - **1-hour default TTL:** Rules expire automatically via `flags timeout; timeout 1h`. Expired blocks surface as `Block ended` / `ENDED` and re-block only on a new high-risk event while auto-blocking is enabled.
 - **Single-node in-memory state:** Login rate limits, WebSocket tickets, ingestion buckets, and active WebSocket clients live in memory inside a single FastAPI worker.
@@ -128,9 +132,9 @@ HMG_ALLOW_DEV_DEFAULTS=1 HMG_NFT_DRY_RUN=1 \
 cd frontend && npm run dev
 ```
 
-### 3. Production LAN (`--host 0.0.0.0` + `setup_lab.sh`)
+### 3. Production LAN (Console Bound to `127.0.0.1` + `setup_lab.sh`)
 
-FastAPI serves `frontend/dist` directly on non-`/api`, non-`/ws` routes. Bind to `0.0.0.0` so local decoys can post to loopback `127.0.0.1:8000`; `setup_lab.sh` drops non-`lo`/`br-lan` traffic to port `8000`.
+FastAPI serves `frontend/dist` directly on non-`/api`, non-`/ws` routes. Bind Uvicorn to `127.0.0.1` by default so the console and loopback-only `/api/events` stay local to the gateway.
 
 ```bash
 (cd frontend && npm run build)
@@ -142,13 +146,15 @@ export HMG_INGEST_KEY="<12+-char-random-key>"
 export HMG_AUTH_SECRET="<16+-char-hmac-secret>"
 
 # Start services in separate terminals
-venv/bin/uvicorn backend.main:app --host 0.0.0.0 --port 8000 --no-proxy-headers
+venv/bin/uvicorn backend.main:app --host 127.0.0.1 --port 8000 --no-proxy-headers
 sudo ip netns exec protected venv/bin/python3 protected_portal/server.py
 HMG_INGEST_KEY="$HMG_INGEST_KEY" venv/bin/python3 honeypots/run_all.py
 
 # Run autonomous 5-stage attack demo
 sudo ip netns exec attacker venv/bin/python3 scripts/worm_attack.py
 ```
+
+**LAN TLS via reverse proxy:** When exposing the console on a LAN behind a local TLS reverse proxy, (1) deny `/api/events` at the proxy, (2) block the proxy port in `nftables` for `@quarantined_ips`, and (3) only trust `X-Forwarded-For` from the local proxy (`127.0.0.1`).
 
 ### 4. Tests & Benchmarks
 

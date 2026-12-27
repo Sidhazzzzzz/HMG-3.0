@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import secrets
 import subprocess
 import time
@@ -66,6 +67,7 @@ from backend.engine import (
     get_dropped_events_count,
     get_enforced_ips,
     process_event,
+    source_lock,
 )
 from backend.exports import (
     build_blocklist,
@@ -78,29 +80,43 @@ logger = logging.getLogger("hmg.api")
 
 
 class ConnectionManager:
-    """Manages active WebSocket clients for live gateway broadcasts."""
+    """Manages active WebSocket clients and delivers role-scoped payloads."""
 
     def __init__(self) -> None:
-        self.active_connections: list[WebSocket] = []
+        self.active_connections: list[tuple[WebSocket, str]] = []
 
-    async def connect(self, websocket: WebSocket) -> None:
+    async def connect(self, websocket: WebSocket, role: str = "analyst") -> None:
         await websocket.accept()
-        self.active_connections.append(websocket)
+        self.active_connections.append((websocket, role))
 
     def disconnect(self, websocket: WebSocket) -> None:
-        if websocket in self.active_connections:
-            self.active_connections.remove(websocket)
+        self.active_connections = [
+            (conn, role) for conn, role in self.active_connections if conn is not websocket
+        ]
 
-    async def broadcast(self, event_type: str, data: dict[str, Any]) -> None:
-        message = {
+    async def broadcast(
+        self,
+        event_type: str,
+        data: dict[str, Any],
+        owner_data: dict[str, Any] | None = None,
+    ) -> None:
+        ts = utc_now_iso()
+        analyst_message = {
             "type": event_type,
-            "timestamp": utc_now_iso(),
+            "timestamp": ts,
             "data": data,
         }
+        owner_message = {
+            "type": event_type,
+            "timestamp": ts,
+            "data": owner_data if owner_data is not None else data,
+        }
         stale: list[WebSocket] = []
-        for connection in list(self.active_connections):
+        for connection, role in list(self.active_connections):
             try:
-                await connection.send_json(message)
+                await connection.send_json(
+                    owner_message if role == "owner" else analyst_message
+                )
             except Exception:
                 stale.append(connection)
         for connection in stale:
@@ -176,7 +192,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="HMG 3.0 Gateway API",
-    version="3.0.0",
+    version="3.0.1",
     lifespan=lifespan,
 )
 
@@ -189,8 +205,36 @@ app.add_middleware(
 )
 
 LOGIN_RATE_LIMIT_MAX_FAILURES = 5
+GLOBAL_LOGIN_RATE_LIMIT_MAX_FAILURES = 20
 LOGIN_RATE_LIMIT_WINDOW_SECONDS = 60.0
 _FAILED_LOGIN_ATTEMPTS: dict[str, list[float]] = {}
+_GLOBAL_FAILED_LOGIN_ATTEMPTS: list[float] = []
+
+WS_DEFAULT_ALLOWED_ORIGINS = frozenset(
+    {
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+        "https://localhost:5173",
+        "https://127.0.0.1:5173",
+        "https://localhost:8000",
+        "https://127.0.0.1:8000",
+    }
+)
+
+
+def _get_allowed_ws_origins() -> frozenset[str]:
+    extra_raw = os.environ.get("HMG_ALLOWED_ORIGINS", "")
+    extras = {o.strip().rstrip("/") for o in extra_raw.split(",") if o.strip()}
+    return WS_DEFAULT_ALLOWED_ORIGINS | extras
+
+
+def _is_allowed_ws_origin(origin: str | None) -> bool:
+    if not origin:
+        return True
+    return origin.strip().rstrip("/") in _get_allowed_ws_origins()
+
 
 WS_TICKET_TTL_SECONDS = 30.0
 _WS_TICKETS: dict[str, tuple[str, str, float]] = {}
@@ -210,6 +254,7 @@ def reset_ws_tickets() -> None:
 def reset_login_rate_limiter() -> None:
     """Clear in-memory failed login timestamps (intended for tests)."""
     _FAILED_LOGIN_ATTEMPTS.clear()
+    _GLOBAL_FAILED_LOGIN_ATTEMPTS.clear()
 
 
 def _prune_login_attempts(client_ip: str, now: float) -> list[float]:
@@ -220,6 +265,14 @@ def _prune_login_attempts(client_ip: str, now: float) -> list[float]:
     else:
         _FAILED_LOGIN_ATTEMPTS.pop(client_ip, None)
     return recent
+
+
+def _prune_global_login_attempts(now: float) -> list[float]:
+    cutoff = now - LOGIN_RATE_LIMIT_WINDOW_SECONDS
+    _GLOBAL_FAILED_LOGIN_ATTEMPTS[:] = [
+        ts for ts in _GLOBAL_FAILED_LOGIN_ATTEMPTS if ts > cutoff
+    ]
+    return _GLOBAL_FAILED_LOGIN_ATTEMPTS
 
 
 @app.middleware("http")
@@ -290,6 +343,99 @@ def _set_auto_block_setting(new_value: bool, actor: str, action: str) -> None:
 _ENFORCED_UNSET: Any = object()
 
 
+def _build_owner_protocols(events: list[dict[str, Any]]) -> list[str]:
+    """Return canonical decoy protocols that received data (excluding connect_only)."""
+    seen: set[str] = set()
+    for ev in events:
+        etype = str(ev.get("event_type", "")).lower()
+        if etype == "connect_only":
+            continue
+        service = str(ev.get("honeypot_service", "")).lower()
+        if service == "http_decoy" or etype.startswith("http_"):
+            seen.add("HTTP")
+        elif service == "ssh_decoy" or etype.startswith("ssh_"):
+            seen.add("SSH")
+        elif service == "smb_decoy" or etype.startswith("smb_"):
+            seen.add("SMB")
+        elif service == "redis_decoy" or etype.startswith("redis_"):
+            seen.add("REDIS")
+    return [p for p in ("HTTP", "SSH", "SMB", "REDIS") if p in seen]
+
+
+def _build_owner_behavior_chips(risk_breakdown: list[dict[str, Any]]) -> list[str]:
+    """Build plain-English owner chips from triggered scoring rule IDs."""
+    rule_ids = {str(r.get("rule_id", "")) for r in risk_breakdown}
+    chips: list[str] = []
+    if "http_sensitive_path" in rule_ids or "http_multiple_probes" in rule_ids:
+        chips.append("Probed Admin Login")
+    if "ssh_login_attempt" in rule_ids or "ssh_post_login_recon" in rule_ids:
+        chips.append("Tried Remote Control")
+    if "smb_share_probe" in rule_ids:
+        chips.append("Searched Shared Folders")
+    if "redis_destructive_command" in rule_ids:
+        chips.append("Tried to Wipe or Reconfigure Database")
+    elif "redis_probe" in rule_ids:
+        chips.append("Probed Internal Database")
+    if not chips:
+        chips.append("Checked Decoy Portal")
+    return chips
+
+
+def _project_owner_incident(
+    incident: dict[str, Any],
+    *,
+    include_timeline: bool = False,
+    timeline: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Project an incident strictly for the owner role (no SOC/MITRE/IOC/raw details)."""
+    device_name = incident.get("friendly_name") or incident.get("device_name") or resolve_friendly_name(str(incident.get("source_ip", "")))
+    source_timeline = timeline if timeline is not None else (incident.get("timeline") or [])
+    projected: dict[str, Any] = {
+        "id": incident["id"],
+        "source_ip": incident["source_ip"],
+        "device_name": device_name,
+        "friendly_name": device_name,
+        "status": incident["status"],
+        "enforced": incident.get("enforced"),
+        "blocking_failed": bool(incident.get("blocking_failed", False)),
+        "reason": incident.get("reason", ""),
+        "owner_summary": incident.get("owner_summary") or incident.get("reason", ""),
+        "event_count": incident.get("event_count", 0),
+        "first_seen": incident.get("first_seen"),
+        "last_seen": incident.get("last_seen"),
+        "decided_by": incident.get("decided_by"),
+        "decided_at": incident.get("decided_at"),
+        "protocols": list(incident.get("protocols") or _build_owner_protocols(source_timeline)),
+        "behavior_chips": list(
+            incident.get("behavior_chips")
+            or _build_owner_behavior_chips(incident.get("risk_breakdown") or [])
+        ),
+    }
+    if include_timeline:
+        projected["timeline"] = [
+            {
+                "id": ev["id"],
+                "timestamp": ev["timestamp"],
+                "honeypot_service": ev["honeypot_service"],
+                "event_type": ev["event_type"],
+            }
+            for ev in source_timeline
+        ]
+    return projected
+
+
+def _load_incident_protocols(incident_id: int) -> list[str]:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT honeypot_service, event_type FROM events WHERE incident_id = ?",
+            (incident_id,),
+        ).fetchall()
+        return _build_owner_protocols([dict(r) for r in rows])
+    finally:
+        conn.close()
+
+
 def _enrich_incident(
     conn: Any,
     inc_row: Any,
@@ -351,6 +497,8 @@ def _enrich_incident(
         "mitre_tags": analysis["mitre_tags"],
         "iocs": analysis["iocs"],
         "owner_summary": analysis["owner_summary"],
+        "protocols": _build_owner_protocols(timeline),
+        "behavior_chips": _build_owner_behavior_chips(analysis["risk_breakdown"]),
     }
     if include_timeline:
         payload["timeline"] = timeline
@@ -371,6 +519,11 @@ async def create_ws_ticket(
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
+    if not _is_allowed_ws_origin(websocket.headers.get("origin")):
+        await websocket.close(code=1008)
+        return
+
+    role = "analyst"
     if not is_auth_disabled():
         now = time.monotonic()
         _prune_ws_tickets(now)
@@ -382,8 +535,9 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         if entry is None or entry[2] <= now:
             await websocket.close(code=1008)
             return
+        role = entry[1]
 
-    await ws_manager.connect(websocket)
+    await ws_manager.connect(websocket, role=role)
     try:
         while True:
             await websocket.receive_text()
@@ -394,9 +548,17 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 @app.post("/api/auth/login")
 async def login(body: LoginRequest, request: Request) -> dict[str, Any]:
     client_ip = request.client.host if request.client else "unknown"
+    is_strict_loopback = client_ip in LOOPBACK_HOSTS
     now = time.monotonic()
     recent_failures = _prune_login_attempts(client_ip, now)
-    if len(recent_failures) >= LOGIN_RATE_LIMIT_MAX_FAILURES:
+    global_failures = _prune_global_login_attempts(now)
+    if (
+        len(recent_failures) >= LOGIN_RATE_LIMIT_MAX_FAILURES
+        or (
+            not is_strict_loopback
+            and len(global_failures) >= GLOBAL_LOGIN_RATE_LIMIT_MAX_FAILURES
+        )
+    ):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many failed login attempts. Try again in 60 seconds.",
@@ -410,12 +572,29 @@ async def login(body: LoginRequest, request: Request) -> dict[str, Any]:
     if user is None:
         recent_failures.append(now)
         _FAILED_LOGIN_ATTEMPTS[client_ip] = recent_failures
+        if not is_strict_loopback:
+            global_failures.append(now)
+        await asyncio.to_thread(
+            append_audit,
+            f"client:{client_ip}",
+            "login_failed",
+            {
+                "client_ip": client_ip,
+                "attempted_mode": "pin" if body.pin else "credentials",
+            },
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid credentials",
         )
     ttl = get_token_ttl_seconds()
     token = create_token(actor=user.actor, role=user.role, ttl_seconds=ttl)
+    await asyncio.to_thread(
+        append_audit,
+        user.actor,
+        "login_succeeded",
+        {"client_ip": client_ip, "role": user.role},
+    )
     return {
         "access_token": token,
         "token_type": "bearer",
@@ -452,27 +631,46 @@ async def ingest_event(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Event ingestion is restricted to loopback addresses",
         )
-    if not check_ingest_rate_limit(event.source_ip):
+    if not check_ingest_rate_limit(
+        event.source_ip, event.honeypot_service, event.event_type
+    ):
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Per-source event rate limit exceeded",
         )
     result = await asyncio.to_thread(process_event, event)
+    analyst_event_payload = {
+        "event_id": result["event_id"],
+        "source_ip": event.source_ip,
+        "friendly_name": result["friendly_name"],
+        "honeypot_service": event.honeypot_service,
+        "event_type": event.event_type,
+        "risk_score": result["risk_score"],
+        "risk_tier": result["risk_tier"],
+    }
+    owner_event_payload = {
+        "event_id": result["event_id"],
+        "source_ip": event.source_ip,
+        "device_name": result["friendly_name"],
+        "friendly_name": result["friendly_name"],
+        "honeypot_service": event.honeypot_service,
+        "event_type": event.event_type,
+    }
     await ws_manager.broadcast(
         "event_received",
-        {
-            "event_id": result["event_id"],
-            "source_ip": event.source_ip,
-            "friendly_name": result["friendly_name"],
-            "honeypot_service": event.honeypot_service,
-            "event_type": event.event_type,
-            "risk_score": result["risk_score"],
-            "risk_tier": result["risk_tier"],
-        },
+        analyst_event_payload,
+        owner_data=owner_event_payload,
     )
     if result["incident"] is not None:
-        await ws_manager.broadcast("incident_updated", result["incident"])
-        schedule_incident_alert(result["incident"])
+        inc = result["incident"]
+        protocols = await asyncio.to_thread(_load_incident_protocols, inc["id"])
+        inc["protocols"] = protocols
+        inc["behavior_chips"] = _build_owner_behavior_chips(
+            inc.get("risk_breakdown") or []
+        )
+        owner_inc = _project_owner_incident(inc, include_timeline=False)
+        await ws_manager.broadcast("incident_updated", inc, owner_data=owner_inc)
+        schedule_incident_alert(inc)
     if result["quarantine"] is not None:
         await ws_manager.broadcast("quarantine_changed", result["quarantine"])
     return result
@@ -549,7 +747,7 @@ async def list_devices(
 @app.get("/api/incidents")
 async def list_incidents(
     view: str | None = Query(default=None),
-    _user: AuthUser = Depends(require_operator),
+    user: AuthUser = Depends(require_operator),
 ) -> list[dict[str, Any]]:
     def _load() -> list[dict[str, Any]]:
         enforced_ips = get_enforced_ips()
@@ -563,7 +761,12 @@ async def list_incidents(
                 for row in rows
             ]
             if view == "owner":
-                return [inc for inc in incidents if inc["risk_tier"] != "noise"]
+                incidents = [inc for inc in incidents if inc["risk_tier"] != "noise"]
+            if user.role == "owner":
+                return [
+                    _project_owner_incident(inc, include_timeline=False)
+                    for inc in incidents
+                ]
             return incidents
         finally:
             conn.close()
@@ -574,7 +777,7 @@ async def list_incidents(
 @app.get("/api/incidents/{incident_id}")
 async def get_incident(
     incident_id: int,
-    _user: AuthUser = Depends(require_operator),
+    user: AuthUser = Depends(require_operator),
 ) -> dict[str, Any]:
     def _load() -> dict[str, Any]:
         conn = get_connection()
@@ -584,7 +787,10 @@ async def get_incident(
             ).fetchone()
             if row is None:
                 raise HTTPException(status_code=404, detail="Incident not found")
-            return _enrich_incident(conn, row, include_timeline=True)
+            enriched = _enrich_incident(conn, row, include_timeline=True)
+            if user.role == "owner":
+                return _project_owner_incident(enriched, include_timeline=True)
+            return enriched
         finally:
             conn.close()
 
@@ -681,77 +887,78 @@ async def manual_quarantine(
 
     def _persist_quarantine() -> dict[str, Any]:
         now_iso = utc_now_iso()
-        conn = get_connection()
-        try:
-            with conn:
-                conn.execute(
-                    """
-                    INSERT INTO devices (ip_address, zone, status, first_seen, last_seen)
-                    VALUES (?, 'lan', 'quarantined', ?, ?)
-                    ON CONFLICT(ip_address) DO UPDATE SET
-                        status = 'quarantined',
-                        last_seen = excluded.last_seen
-                    """,
-                    (ip, now_iso, now_iso),
-                )
-                inc_row = conn.execute(
-                    """
-                    SELECT * FROM incidents
-                    WHERE source_ip = ?
-                      AND status IN ('pending_approval', 'auto_quarantined', 'quarantined')
-                    ORDER BY id DESC
-                    LIMIT 1
-                    """,
-                    (ip,),
-                ).fetchone()
-                if inc_row is not None:
-                    incident_id = int(inc_row["id"])
+        with source_lock(ip):
+            conn = get_connection()
+            try:
+                with conn:
                     conn.execute(
                         """
-                        UPDATE incidents
-                        SET status = 'quarantined', decided_by = ?, decided_at = ?
-                        WHERE id = ?
+                        INSERT INTO devices (ip_address, zone, status, first_seen, last_seen)
+                        VALUES (?, 'lan', 'quarantined', ?, ?)
+                        ON CONFLICT(ip_address) DO UPDATE SET
+                            status = 'quarantined',
+                            last_seen = excluded.last_seen
                         """,
-                        (user.actor, now_iso, incident_id),
+                        (ip, now_iso, now_iso),
                     )
-                else:
-                    cur = conn.execute(
+                    inc_row = conn.execute(
                         """
-                        INSERT INTO incidents (
-                            source_ip, status, severity, reason, event_count,
-                            first_seen, last_seen, decided_by, decided_at
-                        )
-                        VALUES (?, 'quarantined', 'high', ?, 0, ?, ?, ?, ?)
+                        SELECT * FROM incidents
+                        WHERE source_ip = ?
+                          AND status IN ('pending_approval', 'auto_quarantined', 'quarantined')
+                        ORDER BY id DESC
+                        LIMIT 1
                         """,
-                        (ip, reason, now_iso, now_iso, user.actor, now_iso),
-                    )
-                    incident_id = int(cur.lastrowid)
-
-                if q_result["action"] == "quarantined":
-                    conn.execute(
-                        """
-                        INSERT INTO quarantines (
-                            incident_id, ip_address, status, rule_handle,
-                            reason, created_at, created_by
+                        (ip,),
+                    ).fetchone()
+                    if inc_row is not None:
+                        incident_id = int(inc_row["id"])
+                        conn.execute(
+                            """
+                            UPDATE incidents
+                            SET status = 'quarantined', decided_by = ?, decided_at = ?
+                            WHERE id = ?
+                            """,
+                            (user.actor, now_iso, incident_id),
                         )
-                        VALUES (?, ?, 'quarantined', ?, ?, ?, ?)
-                        """,
-                        (
-                            incident_id,
-                            ip,
-                            f"{NFT_SET_NAME}:{ip}",
-                            reason,
-                            now_iso,
-                            user.actor,
-                        ),
-                    )
+                    else:
+                        cur = conn.execute(
+                            """
+                            INSERT INTO incidents (
+                                source_ip, status, severity, reason, event_count,
+                                first_seen, last_seen, decided_by, decided_at
+                            )
+                            VALUES (?, 'quarantined', 'high', ?, 0, ?, ?, ?, ?)
+                            """,
+                            (ip, reason, now_iso, now_iso, user.actor, now_iso),
+                        )
+                        incident_id = int(cur.lastrowid)
 
-                refreshed = conn.execute(
-                    "SELECT * FROM incidents WHERE id = ?", (incident_id,)
-                ).fetchone()
-                result_inc = _enrich_incident(conn, refreshed, include_timeline=False)
-        finally:
-            conn.close()
+                    if q_result["action"] == "quarantined":
+                        conn.execute(
+                            """
+                            INSERT INTO quarantines (
+                                incident_id, ip_address, status, rule_handle,
+                                reason, created_at, created_by
+                            )
+                            VALUES (?, ?, 'quarantined', ?, ?, ?, ?)
+                            """,
+                            (
+                                incident_id,
+                                ip,
+                                f"{NFT_SET_NAME}:{ip}",
+                                reason,
+                                now_iso,
+                                user.actor,
+                            ),
+                        )
+
+                    refreshed = conn.execute(
+                        "SELECT * FROM incidents WHERE id = ?", (incident_id,)
+                    ).fetchone()
+                    result_inc = _enrich_incident(conn, refreshed, include_timeline=False)
+            finally:
+                conn.close()
 
         append_audit(
             actor=user.actor,
@@ -766,9 +973,15 @@ async def manual_quarantine(
         return result_inc
 
     updated_incident = await asyncio.to_thread(_persist_quarantine)
+    owner_incident = _project_owner_incident(updated_incident, include_timeline=False)
     await ws_manager.broadcast("quarantine_changed", q_result)
-    await ws_manager.broadcast("incident_updated", updated_incident)
-    return {"quarantine": q_result, "incident": updated_incident}
+    await ws_manager.broadcast(
+        "incident_updated", updated_incident, owner_data=owner_incident
+    )
+    return {
+        "quarantine": q_result,
+        "incident": owner_incident if user.role == "owner" else updated_incident,
+    }
 
 
 @app.post("/api/release/{ip}")
@@ -851,10 +1064,17 @@ async def manual_release(
         return result_list
 
     updated_incidents = await asyncio.to_thread(_persist_release)
+    owner_incidents = [
+        _project_owner_incident(inc, include_timeline=False)
+        for inc in updated_incidents
+    ]
     await ws_manager.broadcast("quarantine_changed", release_result)
-    for inc in updated_incidents:
-        await ws_manager.broadcast("incident_updated", inc)
-    return {"release": release_result, "incidents": updated_incidents}
+    for inc, owner_inc in zip(updated_incidents, owner_incidents):
+        await ws_manager.broadcast("incident_updated", inc, owner_data=owner_inc)
+    return {
+        "release": release_result,
+        "incidents": owner_incidents if user.role == "owner" else updated_incidents,
+    }
 
 
 @app.post("/api/incidents/{incident_id}/dismiss")
@@ -912,8 +1132,11 @@ async def dismiss_incident(
         return result_inc
 
     updated = await asyncio.to_thread(_persist_dismiss)
-    await ws_manager.broadcast("incident_updated", updated)
-    return updated
+    owner_updated = _project_owner_incident(updated, include_timeline=False)
+    await ws_manager.broadcast(
+        "incident_updated", updated, owner_data=owner_updated
+    )
+    return owner_updated if user.role == "owner" else updated
 
 
 @app.get("/api/firewall/rules")
@@ -1034,7 +1257,7 @@ async def update_protection(
             recent_failures.append(now)
             _FAILED_LOGIN_ATTEMPTS[client_ip] = recent_failures
             raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
+                status_code=status.HTTP_403_FORBIDDEN,
                 detail="Valid Owner PIN required to turn off automatic blocking.",
             )
 

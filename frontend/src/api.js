@@ -190,7 +190,6 @@ export function updateProtection(autoBlock, pin = null) {
   }
   return request('/api/protection', {
     method: 'POST',
-    ignoreUnauthorized: true,
     body: JSON.stringify(body),
   })
 }
@@ -448,6 +447,9 @@ export function getRiskTierMeta(tier) {
 }
 
 export function deriveProtocolTags(incident) {
+  if (Array.isArray(incident?.protocols)) {
+    return incident.protocols
+  }
   const tags = []
   const ruleIds = new Set((incident?.risk_breakdown || []).map((r) => r.rule_id))
   const iocs = incident?.iocs || {}
@@ -473,7 +475,7 @@ export function deriveProtocolTags(incident) {
   ) {
     tags.push('SMB')
   }
-  if (ruleIds.has('redis_probe')) {
+  if (ruleIds.has('redis_probe') || ruleIds.has('redis_destructive_command')) {
     tags.push('REDIS')
   }
 
