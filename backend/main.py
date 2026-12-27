@@ -67,6 +67,7 @@ from backend.engine import (
     get_dropped_events_count,
     get_enforced_ips,
     process_event,
+    source_lock,
 )
 from backend.exports import (
     build_blocklist,
@@ -886,77 +887,78 @@ async def manual_quarantine(
 
     def _persist_quarantine() -> dict[str, Any]:
         now_iso = utc_now_iso()
-        conn = get_connection()
-        try:
-            with conn:
-                conn.execute(
-                    """
-                    INSERT INTO devices (ip_address, zone, status, first_seen, last_seen)
-                    VALUES (?, 'lan', 'quarantined', ?, ?)
-                    ON CONFLICT(ip_address) DO UPDATE SET
-                        status = 'quarantined',
-                        last_seen = excluded.last_seen
-                    """,
-                    (ip, now_iso, now_iso),
-                )
-                inc_row = conn.execute(
-                    """
-                    SELECT * FROM incidents
-                    WHERE source_ip = ?
-                      AND status IN ('pending_approval', 'auto_quarantined', 'quarantined')
-                    ORDER BY id DESC
-                    LIMIT 1
-                    """,
-                    (ip,),
-                ).fetchone()
-                if inc_row is not None:
-                    incident_id = int(inc_row["id"])
+        with source_lock(ip):
+            conn = get_connection()
+            try:
+                with conn:
                     conn.execute(
                         """
-                        UPDATE incidents
-                        SET status = 'quarantined', decided_by = ?, decided_at = ?
-                        WHERE id = ?
+                        INSERT INTO devices (ip_address, zone, status, first_seen, last_seen)
+                        VALUES (?, 'lan', 'quarantined', ?, ?)
+                        ON CONFLICT(ip_address) DO UPDATE SET
+                            status = 'quarantined',
+                            last_seen = excluded.last_seen
                         """,
-                        (user.actor, now_iso, incident_id),
+                        (ip, now_iso, now_iso),
                     )
-                else:
-                    cur = conn.execute(
+                    inc_row = conn.execute(
                         """
-                        INSERT INTO incidents (
-                            source_ip, status, severity, reason, event_count,
-                            first_seen, last_seen, decided_by, decided_at
-                        )
-                        VALUES (?, 'quarantined', 'high', ?, 0, ?, ?, ?, ?)
+                        SELECT * FROM incidents
+                        WHERE source_ip = ?
+                          AND status IN ('pending_approval', 'auto_quarantined', 'quarantined')
+                        ORDER BY id DESC
+                        LIMIT 1
                         """,
-                        (ip, reason, now_iso, now_iso, user.actor, now_iso),
-                    )
-                    incident_id = int(cur.lastrowid)
-
-                if q_result["action"] == "quarantined":
-                    conn.execute(
-                        """
-                        INSERT INTO quarantines (
-                            incident_id, ip_address, status, rule_handle,
-                            reason, created_at, created_by
+                        (ip,),
+                    ).fetchone()
+                    if inc_row is not None:
+                        incident_id = int(inc_row["id"])
+                        conn.execute(
+                            """
+                            UPDATE incidents
+                            SET status = 'quarantined', decided_by = ?, decided_at = ?
+                            WHERE id = ?
+                            """,
+                            (user.actor, now_iso, incident_id),
                         )
-                        VALUES (?, ?, 'quarantined', ?, ?, ?, ?)
-                        """,
-                        (
-                            incident_id,
-                            ip,
-                            f"{NFT_SET_NAME}:{ip}",
-                            reason,
-                            now_iso,
-                            user.actor,
-                        ),
-                    )
+                    else:
+                        cur = conn.execute(
+                            """
+                            INSERT INTO incidents (
+                                source_ip, status, severity, reason, event_count,
+                                first_seen, last_seen, decided_by, decided_at
+                            )
+                            VALUES (?, 'quarantined', 'high', ?, 0, ?, ?, ?, ?)
+                            """,
+                            (ip, reason, now_iso, now_iso, user.actor, now_iso),
+                        )
+                        incident_id = int(cur.lastrowid)
 
-                refreshed = conn.execute(
-                    "SELECT * FROM incidents WHERE id = ?", (incident_id,)
-                ).fetchone()
-                result_inc = _enrich_incident(conn, refreshed, include_timeline=False)
-        finally:
-            conn.close()
+                    if q_result["action"] == "quarantined":
+                        conn.execute(
+                            """
+                            INSERT INTO quarantines (
+                                incident_id, ip_address, status, rule_handle,
+                                reason, created_at, created_by
+                            )
+                            VALUES (?, ?, 'quarantined', ?, ?, ?, ?)
+                            """,
+                            (
+                                incident_id,
+                                ip,
+                                f"{NFT_SET_NAME}:{ip}",
+                                reason,
+                                now_iso,
+                                user.actor,
+                            ),
+                        )
+
+                    refreshed = conn.execute(
+                        "SELECT * FROM incidents WHERE id = ?", (incident_id,)
+                    ).fetchone()
+                    result_inc = _enrich_incident(conn, refreshed, include_timeline=False)
+            finally:
+                conn.close()
 
         append_audit(
             actor=user.actor,

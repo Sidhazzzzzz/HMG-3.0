@@ -33,7 +33,7 @@ _INGEST_TIMESTAMPS: dict[tuple[str, str, str], list[float]] = {}
 _DROPPED_EVENTS_COUNT = 0
 
 
-def _get_source_lock(source_ip: str) -> threading.Lock:
+def source_lock(source_ip: str) -> threading.Lock:
     """Return a per-source-IP mutex to serialize correlation and state transitions."""
     with _SOURCE_LOCKS_GUARD:
         lock = _SOURCE_LOCKS.get(source_ip)
@@ -41,6 +41,9 @@ def _get_source_lock(source_ip: str) -> threading.Lock:
             lock = threading.Lock()
             _SOURCE_LOCKS[source_ip] = lock
         return lock
+
+
+_get_source_lock = source_lock
 
 
 def reset_ingest_rate_limiter() -> None:
@@ -861,7 +864,9 @@ def _process_event_locked(
 
     conn2 = get_connection(db_path)
     try:
-        with conn2:
+        conn2.isolation_level = None
+        conn2.execute("BEGIN IMMEDIATE;")
+        try:
             # Re-check inside write transaction so concurrent manual_quarantine
             # never triggers a duplicate open incident or status downgrade.
             latest_open = conn2.execute(
@@ -993,34 +998,39 @@ def _process_event_locked(
             inc_row = conn2.execute(
                 "SELECT * FROM incidents WHERE id = ?", (incident_id,)
             ).fetchone()
-            enforced_after = get_enforced_ips()
-            enforced_now: bool | None = (
-                event.source_ip in enforced_after
-                if enforced_after is not None
-                else None
-            )
-            incident_payload = {
-                "id": int(inc_row["id"]),
-                "source_ip": inc_row["source_ip"],
-                "friendly_name": friendly_name,
-                "status": inc_row["status"],
-                "enforced": enforced_now,
-                "blocking_failed": blocking_failed,
-                "severity": inc_row["severity"],
-                "reason": owner_summary,
-                "event_count": int(inc_row["event_count"]),
-                "first_seen": inc_row["first_seen"],
-                "last_seen": inc_row["last_seen"],
-                "decided_by": inc_row["decided_by"],
-                "decided_at": inc_row["decided_at"],
-                "risk_score": risk_score,
-                "risk_tier": risk_tier,
-                "risk_breakdown": risk_breakdown,
-                "mitre_tags": mitre_tags,
-                "iocs": iocs,
-                "owner_summary": owner_summary,
-                "replay_steps": build_replay_steps(correlated_events),
-            }
+            conn2.execute("COMMIT;")
+        except Exception:
+            conn2.execute("ROLLBACK;")
+            raise
+
+        enforced_after = get_enforced_ips()
+        enforced_now: bool | None = (
+            event.source_ip in enforced_after
+            if enforced_after is not None
+            else None
+        )
+        incident_payload = {
+            "id": int(inc_row["id"]),
+            "source_ip": inc_row["source_ip"],
+            "friendly_name": friendly_name,
+            "status": inc_row["status"],
+            "enforced": enforced_now,
+            "blocking_failed": blocking_failed,
+            "severity": inc_row["severity"],
+            "reason": owner_summary,
+            "event_count": int(inc_row["event_count"]),
+            "first_seen": inc_row["first_seen"],
+            "last_seen": inc_row["last_seen"],
+            "decided_by": inc_row["decided_by"],
+            "decided_at": inc_row["decided_at"],
+            "risk_score": risk_score,
+            "risk_tier": risk_tier,
+            "risk_breakdown": risk_breakdown,
+            "mitre_tags": mitre_tags,
+            "iocs": iocs,
+            "owner_summary": owner_summary,
+            "replay_steps": build_replay_steps(correlated_events),
+        }
     finally:
         conn2.close()
 

@@ -1992,4 +1992,65 @@ def test_login_audit_global_rate_limit_and_utf8_pin(
     assert res["role"] == "owner"
 
 
+def test_concurrent_process_event_and_manual_quarantine_no_integrity_error(
+    api_client: TestClient,
+) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from backend.auth import AuthUser
+    from backend.containment import reset_dry_run_rules
+    from backend.db import get_connection
+    from backend.engine import process_event
+    from backend.models import HoneypotEventIn
+
+    owner_user = AuthUser(actor="owner:clinic-staff", role="owner")
+
+    # Repeat across multiple brand-new IPs to force overlap between both handlers
+    for idx in range(10):
+        target_ip = f"10.10.10.{210 + idx}"
+        reset_dry_run_rules()
+        barrier = threading.Barrier(2)
+
+        def _run_event(ip: str = target_ip, bar: threading.Barrier = barrier) -> dict[str, Any]:
+            ev = HoneypotEventIn(
+                source_ip=ip,
+                source_port=58000,
+                target_ip="10.10.10.1",
+                target_port=8088,
+                honeypot_service="http_decoy",
+                event_type="http_sensitive_probe",
+                details={"method": "GET", "path": "/admin"},
+                timestamp="2026-12-27T09:50:00Z",
+            )
+            bar.wait()
+            return process_event(ev)
+
+        def _run_manual(ip: str = target_ip, bar: threading.Barrier = barrier) -> dict[str, Any]:
+            bar.wait()
+            return asyncio.run(main_module.manual_quarantine(ip, user=owner_user))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_run_event)
+            f2 = pool.submit(_run_manual)
+            r1 = f1.result()
+            r2 = f2.result()
+
+        assert r1["incident"]["id"] == r2["incident"]["id"]
+
+        conn = get_connection()
+        try:
+            open_count = conn.execute(
+                """
+                SELECT COUNT(*) FROM incidents
+                WHERE source_ip = ?
+                  AND status IN ('pending_approval', 'auto_quarantined', 'quarantined')
+                """,
+                (target_ip,),
+            ).fetchone()[0]
+            assert open_count == 1
+        finally:
+            conn.close()
+
+
 
