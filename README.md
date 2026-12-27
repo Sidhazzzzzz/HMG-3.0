@@ -79,10 +79,12 @@ flowchart TB
 
 Results from a **100-run sequential Linux namespace lab benchmark** (`Linux 7.0.0-48-generic`, `nftables v1.1.6`) with rotated source IPs (`10.10.10.100–10.10.10.199`), pre-block assertions before each timer start, and expanded benign decoy traffic. Raw per-run rows are in [benchmark_results.csv](benchmark_results.csv).
 
+**Measurement boundary:** `scripts/benchmark.py` posts directly to `/api/events` and measures `trigger_to_block_ms` from event POST to the IP appearing in the `inet hmg_guard @quarantined_ips` `nftables` set (not end-to-end decoy-to-packet-drop latency).
+
 | Mode | Runs / Benign | Min (ms) | p50 (ms) | p95 (ms) | Max (ms) | Enforced | False Positives |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Live Kernel** (`nftables` netns) | 100 / 20 | 226.66 | **311.13** | **381.76** | 419.20 | 100/100 | 0/20 (0%) |
-| **Dry-Run** (in-memory set) | 30 / 20 | 7.33 | 12.90 | 14.37 | 16.37 | 30/30 | 0/20 (0%) |
+| **Live Kernel** (`nftables` netns) | 100 / 20 | 256.98 | **335.19** | **437.41** | 503.47 | 100/100 (missed=0) | 0/20 listed benign scenarios (0.00%) |
+| **Dry-Run** (in-memory set) | 30 / 20 | 7.33 | 12.90 | 14.37 | 16.37 | 30/30 | 0/20 listed benign scenarios (0.00%) |
 
 <details>
 <summary><strong>Tool Compatibility Verification Commands (click to expand)</strong></summary>
