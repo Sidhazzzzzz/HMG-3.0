@@ -14,6 +14,20 @@ logger = logging.getLogger("hmg.honeypots.redis")
 DEFAULT_REDIS_PORT = 6379
 READ_TIMEOUT_SECONDS = 3.0
 MAX_READ_BYTES = 4096
+MAX_BUFFER_BYTES = 16 * 1024
+MAX_COMMANDS_PER_PACKET = 32
+MAX_RESP_ARRAY_LEN = 128
+
+HTTP_METHOD_PREFIXES = (
+    b"GET ",
+    b"POST ",
+    b"PUT ",
+    b"DELETE ",
+    b"HEAD ",
+    b"OPTIONS ",
+    b"PATCH ",
+)
+DESTRUCTIVE_VERBS = frozenset({"SLAVEOF", "REPLICAOF", "FLUSHALL", "FLUSHDB"})
 
 FAKE_REDIS_INFO = (
     "# Server\r\n"
@@ -35,32 +49,100 @@ def _format_bulk_string(text: str) -> bytes:
     return f"${len(encoded)}\r\n".encode("ascii") + encoded + b"\r\n"
 
 
+def is_http_request(data: bytes) -> bool:
+    """Return True if raw input looks like an HTTP request (cross-protocol SSRF guard)."""
+    upper = data.lstrip().upper()
+    if any(upper.startswith(prefix) for prefix in HTTP_METHOD_PREFIXES):
+        return True
+    if b"\r\nHOST:" in upper or b"\nHOST:" in upper or upper.startswith(b"HOST:"):
+        return True
+    return False
+
+
+def parse_redis_commands(
+    buffer: bytes,
+    max_commands: int = MAX_COMMANDS_PER_PACKET,
+    flush_trailing: bool = False,
+) -> tuple[list[list[str]], bytes]:
+    """Incrementally parse pipelined RESP arrays and inline Redis commands.
+
+    Returns ``(commands, remaining_buffer)``.
+    """
+    commands: list[list[str]] = []
+    pos = 0
+    total = len(buffer)
+
+    while pos < total and len(commands) < max_commands:
+        while pos < total and buffer[pos : pos + 1] in (b"\r", b"\n"):
+            pos += 1
+        if pos >= total:
+            break
+
+        if buffer[pos : pos + 1] == b"*":
+            line_end = buffer.find(b"\r\n", pos)
+            if line_end == -1:
+                break
+            try:
+                count = int(buffer[pos + 1 : line_end].decode("ascii"))
+            except (ValueError, UnicodeDecodeError):
+                return commands, b""
+            if count < 0 or count > MAX_RESP_ARRAY_LEN:
+                return commands, b""
+
+            cur = line_end + 2
+            tokens: list[str] = []
+            incomplete = False
+            for _ in range(count):
+                hdr_end = buffer.find(b"\r\n", cur)
+                if hdr_end == -1:
+                    incomplete = True
+                    break
+                if buffer[cur : cur + 1] != b"$":
+                    return commands, b""
+                try:
+                    length = int(buffer[cur + 1 : hdr_end].decode("ascii"))
+                except (ValueError, UnicodeDecodeError):
+                    return commands, b""
+                if length < 0:
+                    tokens.append("")
+                    cur = hdr_end + 2
+                    continue
+                if length > MAX_READ_BYTES:
+                    return commands, b""
+                payload_start = hdr_end + 2
+                payload_end = payload_start + length
+                if payload_end + 2 > total:
+                    incomplete = True
+                    break
+                tokens.append(buffer[payload_start:payload_end].decode("utf-8", errors="replace"))
+                cur = payload_end + 2
+
+            if incomplete:
+                break
+            if tokens:
+                commands.append(tokens)
+            pos = cur
+        else:
+            nl_end = buffer.find(b"\n", pos)
+            if nl_end == -1:
+                if flush_trailing:
+                    line = buffer[pos:].rstrip(b"\r").decode("utf-8", errors="replace").strip()
+                    pos = total
+                    if line:
+                        commands.append(line.split())
+                break
+            line = buffer[pos:nl_end].rstrip(b"\r").decode("utf-8", errors="replace").strip()
+            pos = nl_end + 1
+            if line:
+                commands.append(line.split())
+
+    return commands, buffer[pos:]
+
+
 def parse_redis_command(raw: bytes) -> list[str]:
     """Parse a single RESP array command or inline text command into tokens."""
-    if not raw:
-        return []
-
-    if raw.startswith(b"*"):
-        lines = raw.split(b"\r\n")
-        try:
-            count = int(lines[0][1:].decode("ascii"))
-        except (ValueError, IndexError, UnicodeDecodeError):
-            return []
-        tokens: list[str] = []
-        idx = 1
-        while idx < len(lines) and len(tokens) < count:
-            header = lines[idx]
-            if header.startswith(b"$"):
-                idx += 1
-                if idx < len(lines):
-                    tokens.append(lines[idx].decode("utf-8", errors="replace"))
-            idx += 1
-        return tokens
-
-    text = raw.decode("utf-8", errors="replace").strip()
-    if not text:
-        return []
-    return text.split()
+    cmds, _ = parse_redis_commands(raw, max_commands=1, flush_trailing=True)
+    return cmds[0] if cmds else []
 
 
 def handle_redis_tokens(tokens: list[str]) -> tuple[bytes, dict[str, Any], bool]:
@@ -91,6 +173,9 @@ def handle_redis_tokens(tokens: list[str]) -> tuple[bytes, dict[str, Any], bool]
         return b"*0\r\n", base_details, False
 
     if cmd == "CONFIG":
+        subcmd = args[0].upper()[:32] if args else ""
+        if subcmd:
+            base_details["subcommand"] = subcmd
         return (
             b"-ERR unknown or disabled command 'CONFIG'\r\n",
             base_details,
@@ -129,29 +214,42 @@ async def start_redis_decoy(
         actual_sock = writer.get_extra_info("sockname")
         target_port = int(actual_sock[1]) if actual_sock else bind_port
 
-        try:
-            while True:
-                try:
-                    data = await asyncio.wait_for(
-                        reader.read(MAX_READ_BYTES),
-                        timeout=READ_TIMEOUT_SECONDS,
-                    )
-                except asyncio.TimeoutError:
-                    break
-                if not data:
-                    break
+        pending = b""
+        received_any = False
 
-                # Support multiple pipelined/sequential commands in one buffer or turn.
-                tokens = parse_redis_command(data)
-                if not tokens:
-                    break
+        async def _emit_connect_only() -> None:
+            logger.info(
+                "Redis connect-only probe from %s:%s bytes=0",
+                source_ip,
+                source_port,
+            )
+            event = HoneypotEventIn(
+                source_ip=source_ip,
+                source_port=source_port,
+                target_ip=bind_host,
+                target_port=target_port,
+                protocol="tcp",
+                honeypot_service="redis_decoy",
+                event_type="connect_only",
+                severity="low",
+                details={"bytes_received": 0},
+            )
+            await common.emit_event(event)
 
+        async def _dispatch_commands(cmds: list[list[str]]) -> bool:
+            for tokens in cmds:
                 resp_bytes, details, should_close = handle_redis_tokens(tokens)
+                cmd_name = str(details.get("command", ""))
+                is_critical = (
+                    cmd_name == "AUTH"
+                    or cmd_name in DESTRUCTIVE_VERBS
+                    or (cmd_name == "CONFIG" and details.get("subcommand") == "SET")
+                )
                 logger.info(
                     "Redis probe from %s:%s cmd=%s",
                     source_ip,
                     source_port,
-                    details.get("command"),
+                    cmd_name,
                 )
                 event = HoneypotEventIn(
                     source_ip=source_ip,
@@ -161,7 +259,7 @@ async def start_redis_decoy(
                     protocol="tcp",
                     honeypot_service="redis_decoy",
                     event_type="redis_probe",
-                    severity="critical" if details.get("command") == "AUTH" else "high",
+                    severity="critical" if is_critical else "high",
                     details=details,
                 )
                 await common.emit_event(event)
@@ -170,6 +268,62 @@ async def start_redis_decoy(
                     writer.write(resp_bytes)
                     await writer.drain()
                 if should_close:
+                    return True
+            return False
+
+        try:
+            while True:
+                try:
+                    data = await asyncio.wait_for(
+                        reader.read(MAX_READ_BYTES),
+                        timeout=READ_TIMEOUT_SECONDS,
+                    )
+                except (asyncio.TimeoutError, ConnectionResetError, OSError):
+                    if not received_any:
+                        await _emit_connect_only()
+                    break
+
+                if not data:
+                    if pending:
+                        if is_http_request(pending):
+                            logger.warning(
+                                "Dropped HTTP request on Redis decoy from %s:%s",
+                                source_ip,
+                                source_port,
+                            )
+                        else:
+                            cmds, _ = parse_redis_commands(
+                                pending,
+                                max_commands=MAX_COMMANDS_PER_PACKET,
+                                flush_trailing=True,
+                            )
+                            await _dispatch_commands(cmds)
+                    elif not received_any:
+                        await _emit_connect_only()
+                    break
+
+                received_any = True
+                if len(pending) + len(data) > MAX_BUFFER_BYTES:
+                    logger.warning(
+                        "Redis buffer cap exceeded from %s:%s; closing",
+                        source_ip,
+                        source_port,
+                    )
+                    break
+
+                pending += data
+                if is_http_request(pending):
+                    logger.warning(
+                        "Dropped HTTP request on Redis decoy from %s:%s",
+                        source_ip,
+                        source_port,
+                    )
+                    break
+
+                cmds, pending = parse_redis_commands(
+                    pending, max_commands=MAX_COMMANDS_PER_PACKET
+                )
+                if cmds and await _dispatch_commands(cmds):
                     break
         finally:
             writer.close()

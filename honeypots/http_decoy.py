@@ -69,32 +69,43 @@ INSERT INTO invoices VALUES (1002, 'PAT-88419', 18000, 'paid');
 """
 
 
-PASSWORD_KEYS = frozenset({"password", "passwd", "pwd", "secret"})
-
-
-def _redact_credentials(data: dict[str, Any]) -> dict[str, Any]:
-    """Redact raw password-like fields while preserving presence and length."""
-    redacted: dict[str, Any] = {}
-    password_length: int | None = None
-    for key, value in data.items():
-        if key.lower() in PASSWORD_KEYS:
-            val_str = value if isinstance(value, str) else str(value)
-            password_length = len(val_str)
-            redacted[key] = "[REDACTED]"
-        else:
-            redacted[key] = value
-    if password_length is not None:
-        redacted["password_redacted"] = True
-        redacted["password_length"] = password_length
-    return redacted
-
-
 MAX_BODY_BYTES = 4096
+MAX_STREAM_BODY_BYTES = 64 * 1024  # 64 KB hard ceiling
 MAX_QUERY_KEYS = 20
 
 
-def _extract_credentials(raw_body: bytes, content_type: str) -> dict[str, Any]:
-    """Safely extract structured fields; never persist raw text or malformed JSON."""
+def _summarize_submitted(
+    obj: Any,
+    max_depth: int = 4,
+    max_items: int = 50,
+) -> Any:
+    """Replace all submitted form/JSON leaf values with redacted length markers."""
+    if max_depth <= 0 and isinstance(obj, (dict, list, tuple)):
+        return "[TRUNCATED]"
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for idx, (k, v) in enumerate(obj.items()):
+            if idx >= max_items:
+                break
+            out[str(k)[:64]] = _summarize_submitted(
+                v, max_depth=max_depth - 1, max_items=max_items
+            )
+        return out
+    if isinstance(obj, (list, tuple)):
+        return [
+            _summarize_submitted(
+                item, max_depth=max_depth - 1, max_items=max_items
+            )
+            for item in obj[:max_items]
+        ]
+    if obj is None:
+        return "<redacted len=0>"
+    val_str = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)
+    return f"<redacted len={len(val_str)}>"
+
+
+def _extract_submitted_fields(raw_body: bytes, content_type: str) -> dict[str, Any]:
+    """Return only field names and value lengths; never store raw submitted values."""
     if not raw_body:
         return {}
 
@@ -105,15 +116,15 @@ def _extract_credentials(raw_body: bytes, content_type: str) -> dict[str, Any]:
         try:
             parsed = json.loads(text)
             if isinstance(parsed, dict):
-                return common.sanitize_details(_redact_credentials(parsed))
-            return {"json_body": common.sanitize_details(parsed)}
+                return _summarize_submitted(parsed)
+            return {"_json_body": _summarize_submitted(parsed)}
         except json.JSONDecodeError:
             return {}
 
     if "application/x-www-form-urlencoded" in lowered_ct:
         parsed_qs = parse_qs(text, keep_blank_values=True)
         extracted = {k: v[0] if len(v) == 1 else v for k, v in parsed_qs.items()}
-        return common.sanitize_details(_redact_credentials(extracted))
+        return _summarize_submitted(extracted)
 
     return {}
 
@@ -184,14 +195,24 @@ def create_http_decoy_app(
         ]
 
         content_type = request.headers.get("content-type", "")
-        raw_body = await request.body()
-        credentials = _extract_credentials(raw_body, content_type)
+        chunks: list[bytes] = []
+        total_bytes = 0
+        async for chunk in request.stream():
+            total_bytes += len(chunk)
+            if total_bytes > MAX_STREAM_BODY_BYTES:
+                return JSONResponse(
+                    content={"detail": "Payload Too Large"},
+                    status_code=413,
+                )
+            chunks.append(chunk)
+        raw_body = b"".join(chunks)
+        submitted_fields = _extract_submitted_fields(raw_body, content_type)
 
         response = _build_response(method, path)
 
         has_body = len(raw_body) > 0 and method in {"POST", "PUT", "PATCH"}
         is_sensitive = path in SENSITIVE_PATHS
-        if has_body or (bool(credentials) and method in {"POST", "PUT", "PATCH"}):
+        if has_body or (bool(submitted_fields) and method in {"POST", "PUT", "PATCH"}):
             event_type = "http_credential_probe"
             severity = "critical"
         elif is_sensitive:
@@ -215,8 +236,8 @@ def create_http_decoy_app(
                 ),
                 "body_length": len(raw_body),
             }
-        if credentials:
-            details["credentials"] = credentials
+        if submitted_fields:
+            details["submitted_fields"] = submitted_fields
 
         logger.info(
             "HTTP decoy hit from %s:%s -> %s %s (%s)",

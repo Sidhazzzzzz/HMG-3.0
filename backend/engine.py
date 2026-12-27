@@ -139,6 +139,8 @@ def _append_unique(target: list[str], value: Any) -> None:
 def _event_protocol_family(event: dict[str, Any]) -> str | None:
     service = str(event.get("honeypot_service", "")).lower()
     etype = str(event.get("event_type", "")).lower()
+    if etype == "connect_only":
+        return None
     if service == "http_decoy" or etype.startswith("http_"):
         return "http"
     if service == "ssh_decoy" or etype.startswith("ssh_"):
@@ -320,8 +322,11 @@ def evaluate_risk(events: list[dict[str, Any]]) -> tuple[int, list[dict[str, Any
     redis_events = [
         ev
         for ev in events
-        if ev.get("event_type") == "redis_probe"
-        or str(ev.get("honeypot_service", "")).lower() == "redis_decoy"
+        if ev.get("event_type") != "connect_only"
+        and (
+            ev.get("event_type") == "redis_probe"
+            or str(ev.get("honeypot_service", "")).lower() == "redis_decoy"
+        )
     ]
     if redis_events:
         has_redis_destructive = any(
